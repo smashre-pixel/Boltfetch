@@ -14,7 +14,10 @@ import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
 
-class LinkInspector(private val networkManager: DualNetworkManager) {
+class LinkInspector(
+    private val networkManager: DualNetworkManager,
+    private val youtubeDLEngine: YoutubeDLEngine,
+) {
 
     private val client: OkHttpClient
         get() = networkManager.getDefaultClient()
@@ -33,12 +36,22 @@ class LinkInspector(private val networkManager: DualNetworkManager) {
                 return@withContext Result.success(inspectHlsPlaylist(url, referer = null))
             }
 
+            // Route social media links directly through real yt-dlp extractor (fast, avoids HTTP 429 HTML probes)
+            if (Formatters.isSocialHost(url) && !Formatters.isMediaStreamUrl(url)) {
+                val ytResult = youtubeDLEngine.inspect(url)
+                if (ytResult.isSuccess) return@withContext ytResult
+                // Surface the real yt-dlp diagnostic error for known social sites
+                return@withContext ytResult
+            }
+
             // Probe headers with Range: bytes=0-0 (widely supported and fast)
             val probe = probeUrl(url, referer = null)
             val isHtml = probe.mimeType.contains("text/html", ignoreCase = true) ||
                 probe.mimeType.contains("application/xhtml", ignoreCase = true)
 
             if (isHtml) {
+                val ytResult = youtubeDLEngine.inspect(probe.finalUrl)
+                if (ytResult.isSuccess) return@withContext ytResult
                 return@withContext Result.success(inspectHtmlPage(probe.finalUrl, probe.hostLabel))
             }
 
@@ -71,7 +84,9 @@ class LinkInspector(private val networkManager: DualNetworkManager) {
                 )
             )
         } catch (e: Exception) {
-            Result.failure(e)
+            // Last-chance attempt with yt-dlp for non-standard video pages (e.g. redirects, 403/429 probes)
+            val ytFallback = youtubeDLEngine.inspect(url)
+            if (ytFallback.isSuccess) ytFallback else Result.failure(e)
         }
     }
 

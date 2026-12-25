@@ -164,14 +164,13 @@ fun QueueScreen(
         }
 
         item {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Row(
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -193,14 +192,20 @@ fun QueueScreen(
                         )
                     }
                 }
-
-                if (hasActive) {
-                    TextButton(onClick = onPauseAll) {
-                        Text("Pause all")
-                    }
-                } else if (hasPaused) {
-                    TextButton(onClick = onResumeAll) {
-                        Text("Resume all")
+                if (hasActive || hasPaused) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        if (hasActive) {
+                            TextButton(onClick = onPauseAll) {
+                                Text("Pause all")
+                            }
+                        } else if (hasPaused) {
+                            TextButton(onClick = onResumeAll) {
+                                Text("Resume all")
+                            }
+                        }
                     }
                 }
             }

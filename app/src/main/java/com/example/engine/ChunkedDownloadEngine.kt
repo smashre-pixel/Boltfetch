@@ -52,6 +52,7 @@ class ChunkedDownloadEngine(
     private val dao: DownloadDao,
     private val networkManager: DualNetworkManager,
     private val linkInspector: LinkInspector,
+    private val youtubeDLEngine: YoutubeDLEngine,
     private val settingsRepository: SettingsRepository,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -124,6 +125,7 @@ class ChunkedDownloadEngine(
         supportsRanges: Boolean,
         chunkCount: Int,
         dualNetworkEnabled: Boolean,
+        formatSelector: String = "",
         refererUrl: String? = null,
         thumbnailUrl: String? = null,
         eTag: String? = null,
@@ -134,7 +136,8 @@ class ChunkedDownloadEngine(
         } else {
             Formatters.classifyMediaKind(mimeType, fileName)
         }
-        val shouldExtractAudio = outputFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
+        val shouldExtractAudio = sourceKind != SourceKind.YTDLP &&
+            outputFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
             !mimeType.startsWith("audio/", ignoreCase = true)
 
         val finalName = when {
@@ -155,6 +158,7 @@ class ChunkedDownloadEngine(
                 sourceKind = sourceKind,
                 resolutionLabel = resolutionLabel,
                 targetFormat = outputFormat.name,
+                formatSelector = formatSelector,
                 extractAudioAfter = shouldExtractAudio,
                 extractFormat = if (shouldExtractAudio) outputFormat.name else "",
                 totalBytes = totalBytes,
@@ -210,6 +214,7 @@ class ChunkedDownloadEngine(
 
     fun pauseDownload(id: Long) {
         activeJobs.remove(id)?.cancel()
+        youtubeDLEngine.cancel("bf_$id")
         scope.launch {
             val entity = dao.getDownload(id) ?: return@launch
             if (entity.status != DownloadStatus.COMPLETED && entity.status != DownloadStatus.CANCELLED) {
@@ -246,6 +251,7 @@ class ChunkedDownloadEngine(
 
     fun deleteDownload(id: Long, deleteSavedFile: Boolean = false) {
         activeJobs.remove(id)?.cancel()
+        youtubeDLEngine.cancel("bf_$id")
         scope.launch {
             val entity = dao.getDownload(id)
             if (entity != null) {
@@ -313,11 +319,84 @@ class ChunkedDownloadEngine(
         )
         liveTelemetry[id] = tracker
 
-        if (entity.sourceKind == SourceKind.HLS_STREAM) {
-            runHlsDownload(entity, clients, tracker, settings)
-        } else {
-            runDirectChunkedDownload(entity, clients, tracker)
+        when (entity.sourceKind) {
+            SourceKind.YTDLP -> runYtdlpDownload(entity, tracker)
+            SourceKind.HLS_STREAM -> runHlsDownload(entity, clients, tracker, settings)
+            else -> runDirectChunkedDownload(entity, clients, tracker)
         }
+    }
+
+    private suspend fun runYtdlpDownload(
+        entity: DownloadEntity,
+        tracker: LiveSpeedTracker,
+    ) {
+        val id = entity.id
+        val outFormat = runCatching { OutputFormat.valueOf(entity.targetFormat) }.getOrDefault(OutputFormat.MP4)
+        dao.updateProgress(
+            id, DownloadStatus.PROBING, 0L, entity.totalBytes,
+            0L, 0L, 0L, 0L, 0L, 0, 100, null,
+        )
+
+        var lastEmitMs = 0L
+        val result = youtubeDLEngine.executeDownload(
+            processId = "bf_$id",
+            url = entity.url,
+            desiredFileName = entity.fileName,
+            formatSelector = entity.formatSelector,
+            outputFormat = outFormat,
+            chunkCount = entity.chunkCount,
+            onProgress = { prog ->
+                val now = System.currentTimeMillis()
+                tracker.lastTotalBps = prog.speedBytesPerSec
+                tracker.lastWifiBps = prog.speedBytesPerSec
+                if (now - lastEmitMs >= 350L || prog.percent >= 99.5f) {
+                    lastEmitMs = now
+                    val total = if (prog.totalBytes > 0L) prog.totalBytes else entity.totalBytes
+                    val done = if (total > 0L) ((prog.percent / 100f) * total).toLong() else 0L
+                    val status = when {
+                        prog.statusLine.contains("[Merger]", ignoreCase = true) ||
+                            prog.statusLine.contains("[ExtractAudio]", ignoreCase = true) -> DownloadStatus.CONVERTING
+                        else -> DownloadStatus.DOWNLOADING
+                    }
+                    scope.launch {
+                        dao.updateProgress(
+                            id = id,
+                            status = status,
+                            downloadedBytes = done,
+                            totalBytes = total,
+                            speed = prog.speedBytesPerSec,
+                            wifiSpeed = prog.speedBytesPerSec,
+                            cellularSpeed = 0L,
+                            wifiBytes = done,
+                            cellularBytes = 0L,
+                            completedSegments = prog.percent.toInt().coerceIn(0, 100),
+                            totalSegments = 100,
+                            errorMessage = null,
+                        )
+                    }
+                }
+            },
+        )
+
+        result.fold(
+            onSuccess = { dl ->
+                val saved = MediaStoreSaver.saveCompletedFile(context, dl.outputFile, dl.finalFileName, dl.mimeType)
+                youtubeDLEngine.cleanupTaskFile(dl.outputFile)
+                dao.markCompleted(
+                    id = id,
+                    status = DownloadStatus.COMPLETED,
+                    savedUri = saved.uriString,
+                    savedDisplayPath = saved.displayPath,
+                    mimeType = dl.mimeType,
+                    mediaKind = Formatters.classifyMediaKind(dl.mimeType, saved.finalFileName),
+                    totalBytes = dl.sizeBytes,
+                    downloadedBytes = dl.sizeBytes,
+                )
+            },
+            onFailure = { err ->
+                throw IllegalStateException(err.message ?: "Extraction failed")
+            },
+        )
     }
 
     private suspend fun runDirectChunkedDownload(
@@ -340,26 +419,49 @@ class ChunkedDownloadEngine(
 
         // Probe server if size is unknown
         if (totalBytes <= 0L) {
-            val probeReq = Request.Builder()
-                .url(entity.url)
-                .header("User-Agent", LinkInspector.MOBILE_UA)
-                .header("Range", "bytes=0-0")
-                .apply { if (!entity.refererUrl.isNullOrBlank()) header("Referer", entity.refererUrl!!) }
-                .build()
-            primaryClient.newCall(probeReq).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    throw IllegalStateException("Server responded HTTP ${resp.code}")
+            var attempt = 0
+            while (true) {
+                attempt++
+                val probeReq = Request.Builder()
+                    .url(entity.url)
+                    .header("User-Agent", LinkInspector.MOBILE_UA)
+                    .header("Accept", "*/*")
+                    .header("Range", "bytes=0-0")
+                    .apply { if (!entity.refererUrl.isNullOrBlank()) header("Referer", entity.refererUrl!!) }
+                    .build()
+                val shouldRetry = primaryClient.newCall(probeReq).execute().use { resp ->
+                    if (resp.code == 429 && attempt <= 2) {
+                        val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 8L) ?: 2L
+                        waitSec * 1000L
+                    } else if (resp.code == 429) {
+                        throw IllegalStateException("Rate-limited by server (HTTP 429). Try fewer chunks or open in Sniffer.")
+                    } else if (resp.code == 403) {
+                        throw IllegalStateException("Access blocked (HTTP 403). Open in Sniffer to capture the live stream.")
+                    } else if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("Server responded HTTP ${resp.code}")
+                    } else {
+                        val detectedMime = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
+                        if (detectedMime.contains("text/html", ignoreCase = true) ||
+                            detectedMime.contains("application/xhtml", ignoreCase = true)
+                        ) {
+                            throw IllegalStateException("Link is a webpage, not a direct file. Open it in the Sniffer tab.")
+                        }
+                        val contentRange = resp.header("Content-Range")
+                        if (resp.code == 206 && contentRange != null && contentRange.contains('/')) {
+                            totalBytes = contentRange.substringAfterLast('/').trim().toLongOrNull() ?: -1L
+                            supportsRanges = true
+                        } else {
+                            totalBytes = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                            supportsRanges = resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+                        }
+                        if (detectedMime.isNotBlank()) mimeType = detectedMime
+                        0L
+                    }
                 }
-                val contentRange = resp.header("Content-Range")
-                if (resp.code == 206 && contentRange != null && contentRange.contains('/')) {
-                    totalBytes = contentRange.substringAfterLast('/').trim().toLongOrNull() ?: -1L
-                    supportsRanges = true
+                if (shouldRetry > 0L) {
+                    delay(shouldRetry)
                 } else {
-                    totalBytes = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                    supportsRanges = resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
-                }
-                resp.header("Content-Type")?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }?.let {
-                    mimeType = it
+                    break
                 }
             }
             entity = entity.copy(totalBytes = totalBytes, supportsRanges = supportsRanges, mimeType = mimeType)
@@ -498,59 +600,72 @@ class ChunkedDownloadEngine(
         var windowBytes = 0L
         var windowStart = System.currentTimeMillis()
 
-        bound.client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful && resp.code != 206) {
-                throw IllegalStateException("Chunk #${chunk.chunkIndex} failed: HTTP ${resp.code}")
-            }
-            val body = resp.body ?: throw IllegalStateException("Empty body for chunk #${chunk.chunkIndex}")
-            val writeOffset = if (resp.code == 206) resumeStart else 0L
-            if (resp.code != 206 && localChunkDone > 0L) {
-                totalDownloaded.addAndGet(-localChunkDone)
-                localChunkDone = 0L
-            }
+        var attempt = 0
+        while (true) {
+            attempt++
+            val waitMs = bound.client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 429 && attempt <= 2) {
+                    val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 8L) ?: (attempt * 2L)
+                    return@use waitSec * 1000L
+                }
+                if (resp.code == 429) {
+                    throw IllegalStateException("Rate-limited (HTTP 429). Lower chunks to 4–8 and retry.")
+                }
+                if (!resp.isSuccessful && resp.code != 206) {
+                    throw IllegalStateException("Chunk #${chunk.chunkIndex} failed: HTTP ${resp.code}")
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty body for chunk #${chunk.chunkIndex}")
+                val writeOffset = if (resp.code == 206) resumeStart else 0L
+                if (resp.code != 206 && localChunkDone > 0L) {
+                    totalDownloaded.addAndGet(-localChunkDone)
+                    localChunkDone = 0L
+                }
 
-            RandomAccessFile(tempFile, "rw").use { raf ->
-                raf.seek(writeOffset)
-                body.byteStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read == -1) break
-                        raf.write(buf, 0, read)
-                        localChunkDone += read
-                        windowBytes += read
-                        chunkProgressMap[chunk.chunkIndex]?.set(localChunkDone)
-                        totalDownloaded.addAndGet(read.toLong())
+                RandomAccessFile(tempFile, "rw").use { raf ->
+                    raf.seek(writeOffset)
+                    body.byteStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            raf.write(buf, 0, read)
+                            localChunkDone += read
+                            windowBytes += read
+                            chunkProgressMap[chunk.chunkIndex]?.set(localChunkDone)
+                            totalDownloaded.addAndGet(read.toLong())
 
-                        when (bound.lane) {
-                            NetworkLane.WIFI -> {
-                                tracker.wifiBytesWindow.addAndGet(read.toLong())
-                                tracker.totalWifiBytes.addAndGet(read.toLong())
+                            when (bound.lane) {
+                                NetworkLane.WIFI -> {
+                                    tracker.wifiBytesWindow.addAndGet(read.toLong())
+                                    tracker.totalWifiBytes.addAndGet(read.toLong())
+                                }
+                                NetworkLane.CELLULAR -> {
+                                    tracker.cellBytesWindow.addAndGet(read.toLong())
+                                    tracker.totalCellBytes.addAndGet(read.toLong())
+                                }
+                                else -> tracker.defaultBytesWindow.addAndGet(read.toLong())
                             }
-                            NetworkLane.CELLULAR -> {
-                                tracker.cellBytesWindow.addAndGet(read.toLong())
-                                tracker.totalCellBytes.addAndGet(read.toLong())
-                            }
-                            else -> tracker.defaultBytesWindow.addAndGet(read.toLong())
-                        }
 
-                        val now = System.currentTimeMillis()
-                        if (now - lastPersist >= 350L) {
-                            val elapsedSec = ((now - windowStart).coerceAtLeast(1L)) / 1000.0
-                            val chunkSpeed = (windowBytes / elapsedSec).toLong()
-                            dao.updateChunkProgress(
-                                entity.id, chunk.chunkIndex, localChunkDone,
-                                DownloadStatus.DOWNLOADING, bound.lane, chunkSpeed,
-                            )
-                            lastPersist = now
-                            if (now - windowStart >= 1000L) {
-                                windowBytes = 0L
-                                windowStart = now
+                            val now = System.currentTimeMillis()
+                            if (now - lastPersist >= 350L) {
+                                val elapsedSec = ((now - windowStart).coerceAtLeast(1L)) / 1000.0
+                                val chunkSpeed = (windowBytes / elapsedSec).toLong()
+                                dao.updateChunkProgress(
+                                    entity.id, chunk.chunkIndex, localChunkDone,
+                                    DownloadStatus.DOWNLOADING, bound.lane, chunkSpeed,
+                                )
+                                lastPersist = now
+                                if (now - windowStart >= 1000L) {
+                                    windowBytes = 0L
+                                    windowStart = now
+                                }
                             }
                         }
                     }
                 }
+                0L
             }
+            if (waitMs > 0L) delay(waitMs) else break
         }
 
         dao.updateChunkProgress(

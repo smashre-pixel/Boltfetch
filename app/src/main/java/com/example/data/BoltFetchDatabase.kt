@@ -27,7 +27,7 @@ class BoltTypeConverters {
 
 @Database(
     entities = [DownloadEntity::class, ChunkEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 @TypeConverters(BoltTypeConverters::class)

@@ -37,6 +37,7 @@ enum class SourceKind {
     DIRECT,
     HLS_STREAM,
     SOCIAL_PAGE,
+    YTDLP,
 }
 
 enum class OutputFormat(
@@ -69,6 +70,7 @@ data class DownloadEntity(
     val sourceKind: SourceKind = SourceKind.DIRECT,
     val resolutionLabel: String = "Source",
     val targetFormat: String = "ORIGINAL",
+    val formatSelector: String = "",
     val extractAudioAfter: Boolean = false,
     val extractFormat: String = "",
     val totalBytes: Long = -1L,
@@ -169,6 +171,7 @@ data class MediaVariant(
     val sourceKind: SourceKind = SourceKind.DIRECT,
     val estimatedSizeBytes: Long = -1L,
     val isDirectStream: Boolean = true,
+    val formatSelector: String = "",
 ) {
     val resolutionRank: Int get() = height
 }

@@ -20,7 +20,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -57,6 +60,9 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     settings: EngineSettings,
     networkStatus: NetworkStatus,
+    ytdlpVersion: String,
+    isUpdatingYtdlp: Boolean,
+    onUpdateYtdlp: () -> Unit,
     onSetDualNetwork: (Boolean) -> Unit,
     onSetWifiOnly: (Boolean) -> Unit,
     onSetDefaultChunks: (Int) -> Unit,
@@ -276,6 +282,51 @@ fun SettingsScreen(
             }
         }
 
+        // Social Media Extractor Engine (yt-dlp + FFmpeg)
+        item {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, bolt.success.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Social Extractor (yt-dlp)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Powers YouTube, Instagram, Facebook, TikTok, X & 1,000+ sites with FFmpeg merging and format conversion.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        MetaChip(ytdlpVersion, accent = bolt.success, container = bolt.successContainer)
+                    }
+                    Button(
+                        onClick = onUpdateYtdlp,
+                        enabled = !isUpdatingYtdlp,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("update_ytdlp_button"),
+                    ) {
+                        if (isUpdatingYtdlp) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Updating yt-dlp...")
+                        } else {
+                            Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Update yt-dlp Engine")
+                        }
+                    }
+                }
+            }
+        }
+
         // Theme Mode
         item {
             Surface(
@@ -317,7 +368,7 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Engine Notes", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        text = "• Dual-network bonding requires active Wi-Fi + Mobile Data radios (some carriers/OS versions may need Developer Option 'Mobile data always active').\n• All downloads stream directly to disk so even multi-hour videos use minimal RAM.\n• Protected social streams can be captured by playing them once in the built-in Sniffer browser.\n• Audio extraction runs locally via Android MediaExtractor/MediaMuxer (M4A) and MediaCodec (WAV).",
+                        text = "• Social platforms (YouTube, Instagram, Facebook, TikTok, X, Reddit, etc.) are extracted via bundled yt-dlp + FFmpeg for full resolution picking and MP3/M4A/WAV/FLAC conversion.\n• Tap 'Update yt-dlp Engine' whenever a platform changes its player rules.\n• Direct file links & HLS streams use BoltFetch's dual-network Wi-Fi + Mobile Data chunk engine.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

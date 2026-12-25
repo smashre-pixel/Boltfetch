@@ -171,6 +171,8 @@ private fun BoltFetchRootScreen(viewModel: MainViewModel) {
     val browserTargetUrl by viewModel.browserTargetUrl.collectAsStateWithLifecycle()
     val sniffedMedia by viewModel.sniffedMedia.collectAsStateWithLifecycle()
     val extractingId by viewModel.extractingId.collectAsStateWithLifecycle()
+    val ytdlpVersion by viewModel.ytdlpVersion.collectAsStateWithLifecycle()
+    val isUpdatingYtdlp by viewModel.isUpdatingYtdlp.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -388,6 +390,9 @@ private fun BoltFetchRootScreen(viewModel: MainViewModel) {
                                 AppTab.SETTINGS -> SettingsScreen(
                                     settings = settings,
                                     networkStatus = networkStatus,
+                                    ytdlpVersion = ytdlpVersion,
+                                    isUpdatingYtdlp = isUpdatingYtdlp,
+                                    onUpdateYtdlp = viewModel::updateYtdlpEngine,
                                     onSetDualNetwork = viewModel::setDualNetworkEnabled,
                                     onSetWifiOnly = viewModel::setWifiOnlyMode,
                                     onSetDefaultChunks = viewModel::setDefaultChunkCount,

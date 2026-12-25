@@ -101,8 +101,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _extractingId = MutableStateFlow<Long?>(null)
     val extractingId: StateFlow<Long?> = _extractingId.asStateFlow()
 
+    private val _ytdlpVersion = MutableStateFlow("Bundled")
+    val ytdlpVersion: StateFlow<String> = _ytdlpVersion.asStateFlow()
+
+    private val _isUpdatingYtdlp = MutableStateFlow(false)
+    val isUpdatingYtdlp: StateFlow<Boolean> = _isUpdatingYtdlp.asStateFlow()
+
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            _ytdlpVersion.value = app.youtubeDLEngine.getVersion()
+        }
+    }
+
+    fun updateYtdlpEngine() {
+        if (_isUpdatingYtdlp.value) return
+        _isUpdatingYtdlp.value = true
+        viewModelScope.launch {
+            val res = app.youtubeDLEngine.updateEngine()
+            _isUpdatingYtdlp.value = false
+            res.fold(
+                onSuccess = { msg ->
+                    _ytdlpVersion.value = app.youtubeDLEngine.getVersion()
+                    _messages.tryEmit(msg)
+                },
+                onFailure = { err ->
+                    _messages.tryEmit(err.message ?: "Failed to update yt-dlp")
+                },
+            )
+        }
+    }
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
@@ -218,17 +248,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 supportsRanges = info.supportsRanges || targetSource == SourceKind.HLS_STREAM,
                 chunkCount = chunkCount,
                 dualNetworkEnabled = dualNetwork,
+                formatSelector = selectedVariant?.formatSelector.orEmpty(),
                 refererUrl = info.refererUrl,
                 thumbnailUrl = info.thumbnailUrl,
                 eTag = info.eTag,
                 startImmediately = true,
             )
-            _messages.tryEmit("Added to queue • $chunkCount chunks")
+            _messages.tryEmit(
+                if (targetSource == SourceKind.YTDLP) "Added to queue • yt-dlp + FFmpeg"
+                else "Added to queue • $chunkCount chunks"
+            )
         }
     }
 
     fun startQuickDownload(url: String, customName: String = "") {
         val clean = Formatters.extractFirstUrl(url) ?: return
+        if (Formatters.isSocialHost(clean) && !Formatters.isMediaStreamUrl(clean)) {
+            _linkInput.value = clean
+            _showLinkSheet.value = true
+            inspectLink(clean)
+            _messages.tryEmit("Inspecting ${Formatters.extractHostLabel(clean)} link first...")
+            return
+        }
         val s = settings.value
         val fallbackName = customName.ifBlank {
             val seg = android.net.Uri.parse(clean).lastPathSegment.orEmpty()

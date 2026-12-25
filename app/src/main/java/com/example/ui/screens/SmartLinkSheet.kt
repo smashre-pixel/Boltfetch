@@ -58,11 +58,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.EngineSettings
 import com.example.data.InspectedLink
@@ -266,6 +268,7 @@ fun SmartLinkSheet(
                 }
 
                 is LinkInspectUiState.Error -> {
+                    val isSocial = Formatters.isSocialHost(inspectState.url) && !Formatters.isMediaStreamUrl(inspectState.url)
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = bolt.errorSoft,
@@ -282,19 +285,21 @@ fun SmartLinkSheet(
                                 color = MaterialTheme.colorScheme.error,
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
+                                Button(
                                     onClick = { onOpenInSniffer(inspectState.url) },
-                                    modifier = Modifier.height(48.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp),
                                 ) {
                                     Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Open in Sniffer")
                                 }
-                                Button(
-                                    onClick = { onQuickDownload(inspectState.url) },
-                                    modifier = Modifier.height(48.dp),
-                                ) {
-                                    Text("Force Download")
+                                if (!isSocial) {
+                                    OutlinedButton(
+                                        onClick = { onQuickDownload(inspectState.url) },
+                                        modifier = Modifier.height(48.dp),
+                                    ) {
+                                        Text("Force")
+                                    }
                                 }
                             }
                         }
@@ -365,6 +370,17 @@ private fun InspectedConfigurationSection(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (!info.thumbnailUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = info.thumbnailUrl,
+                    contentDescription = info.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -372,12 +388,13 @@ private fun InspectedConfigurationSection(
                 MetaChip(info.hostLabel.ifBlank { "Link" }, accent = bolt.wifi, container = bolt.wifiContainer)
                 MetaChip(
                     when (info.sourceKind) {
+                        SourceKind.YTDLP -> "YT-DLP + FFMPEG"
                         SourceKind.HLS_STREAM -> "HLS STREAM"
                         SourceKind.SOCIAL_PAGE -> "PAGE"
                         SourceKind.DIRECT -> if (info.supportsRanges) "RESUMABLE" else "SINGLE STREAM"
                     },
-                    accent = if (info.supportsRanges) bolt.success else bolt.cellular,
-                    container = if (info.supportsRanges) bolt.successContainer else bolt.cellularContainer,
+                    accent = if (info.supportsRanges || info.sourceKind == SourceKind.YTDLP) bolt.success else bolt.cellular,
+                    container = if (info.supportsRanges || info.sourceKind == SourceKind.YTDLP) bolt.successContainer else bolt.cellularContainer,
                 )
                 if (info.totalBytes > 0L) {
                     MetaChip(Formatters.formatBytes(info.totalBytes))
@@ -521,15 +538,19 @@ private fun InspectedConfigurationSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 formatOptions.forEach { fmt ->
-                    val isExtracted = fmt in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
+                    val isExtracted = info.sourceKind != SourceKind.YTDLP &&
+                        fmt in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
                         info.mediaKind == MediaKind.VIDEO
+                    val isFfmpeg = info.sourceKind == SourceKind.YTDLP && mode == ModeTab.AUDIO
                     FilterChip(
                         selected = selectedFormat == fmt,
                         onClick = { selectedFormat = fmt },
                         label = {
                             Column(modifier = Modifier.padding(vertical = 2.dp)) {
                                 Text(fmt.label, style = MaterialTheme.typography.labelLarge)
-                                if (isExtracted) {
+                                if (isFfmpeg) {
+                                    Text("FFmpeg", style = MonoMetricSmall, color = bolt.success)
+                                } else if (isExtracted) {
                                     Text("Extract", style = MonoMetricSmall, color = bolt.cellular)
                                 }
                             }
