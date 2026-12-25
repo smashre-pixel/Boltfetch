@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">BoltFetch</string>
+    <string name="tagline">Dual-Network Chunk Accelerator</string>
+    <string name="tab_queue">Queue</string>
+    <string name="tab_browser">Sniffer</string>
+    <string name="tab_files">Files</string>
+    <string name="tab_settings">Engine</string>
+    <string name="add_link">Add Link</string>
+    <string name="paste_link">Paste Link</string>
+    <string name="dual_boost">Dual Boost</string>
+    <string name="wifi_label">Wi-Fi</string>
+    <string name="cellular_label">Mobile Data</string>
+    <string name="combined_label">Combined</string>
+    <string name="empty_queue_title">Ready for high-speed pulls</string>
+    <string name="empty_queue_subtitle">Paste any direct URL, HLS playlist, or social link to split it into parallel chunks across Wi-Fi and mobile data.</string>
+    <string name="empty_files_title">No completed files yet</string>
+    <string name="empty_files_subtitle">Finished downloads saved to Downloads/BoltFetch will appear here for instant playback, sharing, or audio extraction.</string>
+    <string name="notification_channel_name">Active Downloads</string>
+    <string name="notification_channel_desc">Shows live progress, chunk speed, and pause/resume controls for BoltFetch downloads.</string>
+    <string name="cd_add_link">Add new download link</string>
+    <string name="cd_pause">Pause download</string>
+    <string name="cd_resume">Resume download</string>
+    <string name="cd_cancel">Cancel download</string>
+    <string name="cd_delete">Delete download</string>
+    <string name="cd_open_file">Open file</string>
+    <string name="cd_share_file">Share file</string>
+    <string name="cd_extract_audio">Extract audio track</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_refresh">Reload page</string>
+    <string name="cd_clear">Clear input</string>
+</resources>

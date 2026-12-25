@@ -1,0 +1,6 @@
+{
+  "name": "BoltFetch",
+  "description": "Multi-chunk download accelerator with dual Wi-Fi and mobile data bonding, format and resolution selection, HLS stream downloading, and built-in media sniffer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

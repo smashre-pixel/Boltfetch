@@ -1,0 +1,167 @@
+package com.example.util
+
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import com.example.data.MediaKind
+import java.util.Locale
+import kotlin.math.log10
+import kotlin.math.pow
+
+object Formatters {
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes < 0L) return "Unknown size"
+        if (bytes < 1024L) return "$bytes B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        val digitGroups = (log10(bytes.toDouble()) / log10(1024.0)).toInt().coerceIn(0, units.lastIndex)
+        val value = bytes / 1024.0.pow(digitGroups.toDouble())
+        return if (value >= 100 || digitGroups == 0) {
+            String.format(Locale.US, "%.0f %s", value, units[digitGroups])
+        } else if (value >= 10) {
+            String.format(Locale.US, "%.1f %s", value, units[digitGroups])
+        } else {
+            String.format(Locale.US, "%.2f %s", value, units[digitGroups])
+        }
+    }
+
+    fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0 KB/s"
+        return "${formatBytes(bytesPerSec)}/s"
+    }
+
+    fun formatEta(seconds: Long?): String {
+        if (seconds == null || seconds < 0L) return "--:--"
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return when {
+            h > 99 -> ">99h"
+            h > 0 -> String.format(Locale.US, "%dh %02dm", h, m)
+            m > 0 -> String.format(Locale.US, "%dm %02ds", m, s)
+            else -> "${s}s"
+        }
+    }
+
+    fun formatBitrate(bps: Long): String {
+        if (bps <= 0L) return ""
+        val kbps = bps / 1000.0
+        return if (kbps >= 1000) {
+            String.format(Locale.US, "%.1f Mbps", kbps / 1000.0)
+        } else {
+            String.format(Locale.US, "%.0f kbps", kbps)
+        }
+    }
+
+    fun sanitizeFileName(raw: String, fallbackExt: String = "bin"): String {
+        val cleaned = raw
+            .substringBefore('?')
+            .substringBefore('#')
+            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]+"), "_")
+            .trim()
+            .trimStart('.')
+            .take(120)
+        if (cleaned.isBlank()) return "boltfetch_${System.currentTimeMillis()}.$fallbackExt"
+        return if (cleaned.contains('.') && cleaned.substringAfterLast('.').length in 1..6) {
+            cleaned
+        } else if (fallbackExt.isNotBlank()) {
+            "$cleaned.$fallbackExt"
+        } else {
+            cleaned
+        }
+    }
+
+    fun replaceExtension(fileName: String, newExt: String): String {
+        if (newExt.isBlank()) return fileName
+        val cleanExt = newExt.trimStart('.')
+        val base = if (fileName.contains('.')) fileName.substringBeforeLast('.') else fileName
+        return "$base.$cleanExt"
+    }
+
+    fun guessMimeType(fileName: String, fallback: String = "application/octet-stream"): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isBlank()) return fallback
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "ts" -> "video/mp2t"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "wav" -> "audio/wav"
+            "flac" -> "audio/flac"
+            "ogg", "opus" -> "audio/ogg"
+            "m3u8" -> "application/vnd.apple.mpegurl"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: fallback
+        }
+    }
+
+    fun classifyMediaKind(mimeType: String, fileName: String = ""): MediaKind {
+        val mime = mimeType.lowercase(Locale.US)
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return when {
+            mime.startsWith("video/") || ext in setOf("mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v", "3gp") ->
+                MediaKind.VIDEO
+            mime.startsWith("audio/") || ext in setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma") ->
+                MediaKind.AUDIO
+            mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "heic") ->
+                MediaKind.IMAGE
+            mime.contains("pdf") || mime.startsWith("text/") || ext in setOf("pdf", "doc", "docx", "txt", "csv", "epub", "pptx", "xlsx") ->
+                MediaKind.DOCUMENT
+            mime.contains("zip") || mime.contains("rar") || mime.contains("tar") || mime.contains("gzip") ||
+                ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso") ->
+                MediaKind.ARCHIVE
+            else -> MediaKind.OTHER
+        }
+    }
+
+    fun extractFirstUrl(text: String?): String? {
+        if (text.isNullOrBlank()) return null
+        val regex = Regex("https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+", RegexOption.IGNORE_CASE)
+        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']')
+    }
+
+    fun extractHostLabel(url: String): String {
+        val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+            .removePrefix("www.")
+            .removePrefix("m.")
+            .lowercase(Locale.US)
+        return when {
+            host.contains("youtube") || host.contains("youtu.be") -> "YouTube"
+            host.contains("instagram") -> "Instagram"
+            host.contains("tiktok") -> "TikTok"
+            host.contains("twitter") || host == "x.com" || host.endsWith(".x.com") -> "X / Twitter"
+            host.contains("facebook") || host.contains("fb.watch") -> "Facebook"
+            host.contains("reddit") || host.contains("v.redd.it") -> "Reddit"
+            host.contains("vimeo") -> "Vimeo"
+            host.contains("twitch") -> "Twitch"
+            host.contains("pinterest") -> "Pinterest"
+            host.contains("dailymotion") -> "Dailymotion"
+            host.contains("soundcloud") -> "SoundCloud"
+            host.isNotBlank() -> host
+            else -> "Web Link"
+        }
+    }
+
+    fun isSocialHost(url: String): Boolean {
+        val label = extractHostLabel(url)
+        return label in setOf(
+            "YouTube", "Instagram", "TikTok", "X / Twitter",
+            "Facebook", "Reddit", "Vimeo", "Twitch", "Pinterest",
+            "Dailymotion", "SoundCloud"
+        )
+    }
+
+    fun isMediaStreamUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        val exts = listOf(".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
+        return exts.any { clean.endsWith(it) } ||
+            url.contains("mime=video", ignoreCase = true) ||
+            url.contains("mime=audio", ignoreCase = true) ||
+            url.contains(".m3u8", ignoreCase = true)
+    }
+}
