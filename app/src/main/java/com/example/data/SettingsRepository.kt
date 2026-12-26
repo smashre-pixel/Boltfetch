@@ -16,7 +16,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class EngineSettings(
     val dualNetworkEnabled: Boolean = true,
-    val defaultChunkCount: Int = 8,
+    val defaultChunkCount: Int = 32,
     val maxConcurrentDownloads: Int = 3,
     val wifiOnlyMode: Boolean = false,
     val clipboardMonitor: Boolean = true,
@@ -41,7 +41,7 @@ class SettingsRepository(private val context: Context) {
     val settings: Flow<EngineSettings> = context.dataStore.data.map { prefs ->
         EngineSettings(
             dualNetworkEnabled = prefs[Keys.DUAL_NETWORK] ?: true,
-            defaultChunkCount = (prefs[Keys.DEFAULT_CHUNKS] ?: 8).coerceIn(1, 32),
+            defaultChunkCount = (prefs[Keys.DEFAULT_CHUNKS] ?: 32).coerceIn(1, 32),
             maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 5),
             wifiOnlyMode = prefs[Keys.WIFI_ONLY] ?: false,
             clipboardMonitor = prefs[Keys.CLIPBOARD_MONITOR] ?: true,

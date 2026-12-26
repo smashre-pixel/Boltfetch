@@ -279,7 +279,7 @@ class YoutubeDLEngine(private val context: Context) {
             else "best[ext=mp4]/best"
         }
 
-        val safeFragments = chunkCount.coerceIn(1, 4)
+        val safeFragments = chunkCount.coerceIn(1, 32)
         val strategies = buildDownloadStrategies(url, formatSelector, progressiveFallback, isAudioTarget, safeFragments)
         var lastError: Exception? = null
 

@@ -76,7 +76,7 @@ data class DownloadEntity(
     val extractFormat: String = "",
     val totalBytes: Long = -1L,
     val downloadedBytes: Long = 0L,
-    val chunkCount: Int = 8,
+    val chunkCount: Int = 32,
     val supportsRanges: Boolean = true,
     val dualNetworkEnabled: Boolean = true,
     val status: DownloadStatus = DownloadStatus.QUEUED,

@@ -123,7 +123,9 @@ class TorrentEngine(private val context: Context) {
         val aria2LibPaths = resolveAria2LibPaths()
 
         val taskDir = File(torrentRoot, "t_$taskId").apply { if (!exists()) mkdirs() }
-        val maxConns = chunkConnections.coerceIn(1, 16)
+        val splitCount = chunkConnections.coerceIn(1, 32)
+        // aria2c hard-caps --max-connection-per-server at 16 per single server; --split supports 32+.
+        val maxConns = splitCount.coerceIn(1, 16)
         val dhtFile = File(aria2StateDir, "dht.dat")
         val dht6File = File(aria2StateDir, "dht6.dat")
 
@@ -178,7 +180,7 @@ class TorrentEngine(private val context: Context) {
                 "--seed-time=0",
                 "--bt-stop-timeout=300",
                 "--max-connection-per-server=$maxConns",
-                "--split=$maxConns",
+                "--split=$splitCount",
                 "--min-split-size=1M",
                 "--check-certificate=false",
                 "--summary-interval=1",

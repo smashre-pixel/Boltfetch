@@ -332,7 +332,7 @@ class ChunkedDownloadEngine(
 
     private suspend fun ensureSyntheticChunks(downloadId: Long, count: Int): List<ChunkEntity> {
         val existing = dao.getChunks(downloadId)
-        val safe = count.coerceIn(1, 8)
+        val safe = count.coerceIn(1, 32)
         if (existing.size == safe) return existing
         if (existing.isNotEmpty()) dao.deleteChunksForDownload(downloadId)
         val created = (0 until safe).map { idx ->
@@ -387,7 +387,7 @@ class ChunkedDownloadEngine(
             id, DownloadStatus.PROBING, 0L, entity.totalBytes,
             0L, 0L, 0L, 0L, 0L, 0, 100, null,
         )
-        val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(2, 8))
+        val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(1, 32))
 
         var lastEmitMs = 0L
         val result = torrentEngine.downloadTorrent(
@@ -504,7 +504,7 @@ class ChunkedDownloadEngine(
         // Phase 2: Fallback to full yt-dlp subprocess (handles HLS/DASH decryption, audio transcoding, etc.)
         dao.deleteChunksForDownload(id)
         val primaryLane = clients.firstOrNull()?.lane ?: NetworkLane.WIFI
-        val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(2, 8))
+        val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(1, 32))
 
         var lastEmitMs = 0L
         val result = youtubeDLEngine.executeDownload(
@@ -997,14 +997,18 @@ class ChunkedDownloadEngine(
 
         val workerBounds = buildList {
             if (clients.size >= 2) {
-                // TRUE simultaneous bonding: dedicate parallel workers to BOTH Wi-Fi AND Mobile Data!
-                val perLane = (entity.chunkCount / 2).coerceIn(2, 12)
+                // TRUE simultaneous bonding: run up to 32 workers split across Wi-Fi AND Mobile Data!
+                val total = entity.chunkCount.coerceIn(1, 32)
+                val perLane = (total / 2).coerceIn(1, 16)
                 repeat(perLane) {
                     add(clients[0]) // Wi-Fi lane
                     add(clients[1]) // Cellular lane
                 }
+                if (total % 2 == 1) {
+                    add(clients[0])
+                }
             } else {
-                val count = maxOf(entity.chunkCount, 1).coerceAtMost(maxOf(chunks.size, 1)).coerceAtMost(16)
+                val count = entity.chunkCount.coerceIn(1, 32).coerceAtMost(maxOf(chunks.size, 1))
                 repeat(count) { add(clients.first()) }
             }
         }
@@ -1382,8 +1386,8 @@ class ChunkedDownloadEngine(
         val completedCounter = AtomicInteger(0)
         val totalBytesCounter = AtomicLong(0L)
 
-        // Represent chunks visually using up to 16 bucket chunks in Room
-        val bucketCount = minOf(entity.chunkCount.coerceIn(1, 16), segments.size)
+        // Represent chunks visually using up to 32 bucket chunks in Room
+        val bucketCount = minOf(entity.chunkCount.coerceIn(1, 32), segments.size)
         val chunks = dao.getChunks(id).ifEmpty {
             val created = (0 until bucketCount).map { idx ->
                 ChunkEntity(
@@ -1429,7 +1433,7 @@ class ChunkedDownloadEngine(
                 }
             }
 
-            val workerCount = entity.chunkCount.coerceIn(1, minOf(16, segments.size))
+            val workerCount = entity.chunkCount.coerceIn(1, minOf(32, segments.size))
             val workers = (0 until workerCount).map { wIdx ->
                 val bound = clients[wIdx % clients.size]
                 launch(Dispatchers.IO) {

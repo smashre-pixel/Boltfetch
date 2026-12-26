@@ -34,6 +34,12 @@ class DualNetworkManager(context: Context) {
     @Volatile private var cellularClient: OkHttpClient? = null
 
     private val defaultClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(
+            okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 32
+            }
+        )
         .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
         .connectTimeout(18, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
@@ -242,7 +248,7 @@ class DualNetworkManager(context: Context) {
             maxRequests = 64
             maxRequestsPerHost = 32
         }
-        val isolatedPool = ConnectionPool(16, 2, TimeUnit.MINUTES)
+        val isolatedPool = ConnectionPool(32, 2, TimeUnit.MINUTES)
         return OkHttpClient.Builder()
             .dispatcher(isolatedDispatcher)
             .connectionPool(isolatedPool)
