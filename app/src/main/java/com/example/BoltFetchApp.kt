@@ -6,6 +6,7 @@ import com.example.data.SettingsRepository
 import com.example.engine.ChunkedDownloadEngine
 import com.example.engine.DualNetworkManager
 import com.example.engine.LinkInspector
+import com.example.engine.TorrentEngine
 import com.example.engine.YoutubeDLEngine
 
 class BoltFetchApp : Application() {
@@ -18,6 +19,8 @@ class BoltFetchApp : Application() {
         private set
     lateinit var youtubeDLEngine: YoutubeDLEngine
         private set
+    lateinit var torrentEngine: TorrentEngine
+        private set
     lateinit var linkInspector: LinkInspector
         private set
     lateinit var downloadEngine: ChunkedDownloadEngine
@@ -29,6 +32,7 @@ class BoltFetchApp : Application() {
         settingsRepository = SettingsRepository(this)
         networkManager = DualNetworkManager(this).apply { startMonitoring() }
         youtubeDLEngine = YoutubeDLEngine(this)
+        torrentEngine = TorrentEngine(this)
         linkInspector = LinkInspector(networkManager, youtubeDLEngine)
         downloadEngine = ChunkedDownloadEngine(
             context = this,
@@ -36,6 +40,7 @@ class BoltFetchApp : Application() {
             networkManager = networkManager,
             linkInspector = linkInspector,
             youtubeDLEngine = youtubeDLEngine,
+            torrentEngine = torrentEngine,
             settingsRepository = settingsRepository,
         )
     }

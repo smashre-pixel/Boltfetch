@@ -60,6 +60,7 @@ import com.example.data.DownloadEntity
 import com.example.data.DownloadStatus
 import com.example.data.EngineSettings
 import com.example.data.NetworkStatus
+import com.example.data.SourceKind
 import com.example.ui.QueueFilter
 import com.example.ui.components.ChunkAllocationBar
 import com.example.ui.components.DualNetworkHeaderBar
@@ -331,7 +332,14 @@ private fun DownloadQueueCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        MetaChip(entity.resolutionLabel, accent = bolt.wifi, container = bolt.wifiContainer)
+                        when (entity.sourceKind) {
+                            SourceKind.TORRENT -> MetaChip("TORRENT", accent = bolt.cellular, container = bolt.cellularContainer)
+                            SourceKind.YTDLP -> MetaChip("YT-DLP", accent = bolt.success, container = bolt.successContainer)
+                            else -> MetaChip(entity.resolutionLabel, accent = bolt.wifi, container = bolt.wifiContainer)
+                        }
+                        if (entity.sourceKind == SourceKind.YTDLP && entity.resolutionLabel.isNotBlank()) {
+                            MetaChip(entity.resolutionLabel, accent = bolt.wifi, container = bolt.wifiContainer)
+                        }
                         MetaChip("${entity.chunkCount}C")
                         if (entity.dualNetworkEnabled && entity.cellularBytesDownloaded > 0L) {
                             MetaChip("WIFI+CELL", accent = bolt.cellular, container = bolt.cellularContainer)
@@ -386,12 +394,15 @@ private fun DownloadQueueCard(
                     DownloadStatus.ASSEMBLING -> "Assembling stream..."
                     DownloadStatus.CONVERTING -> "Extracting audio..."
                     DownloadStatus.PAUSED -> "Paused • $pct%"
-                    DownloadStatus.FAILED -> entity.errorMessage?.take(34) ?: "Failed"
+                    DownloadStatus.FAILED -> entity.errorMessage ?: "Failed"
                     DownloadStatus.COMPLETED -> "Saved • ${Formatters.formatBytes(entity.totalBytes.takeIf { it > 0 } ?: entity.downloadedBytes)}"
                     else -> buildString {
                         append(Formatters.formatBytes(entity.downloadedBytes))
                         if (entity.totalBytes > 0L) append(" / ${Formatters.formatBytes(entity.totalBytes)}")
-                        else if (entity.totalSegments > 0) append(" (${entity.completedSegments}/${entity.totalSegments} segs)")
+                        else if (entity.totalSegments > 0) {
+                            if (entity.sourceKind == SourceKind.HLS_STREAM) append(" (${entity.completedSegments}/${entity.totalSegments} segs)")
+                            else append(" (${entity.completedSegments}%)")
+                        }
                     }
                 }
                 Text(
@@ -399,7 +410,7 @@ private fun DownloadQueueCard(
                     style = MonoMetricSmall,
                     color = if (entity.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = if (entity.status == DownloadStatus.FAILED) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )

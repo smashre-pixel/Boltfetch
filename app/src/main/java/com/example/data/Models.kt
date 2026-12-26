@@ -38,6 +38,7 @@ enum class SourceKind {
     HLS_STREAM,
     SOCIAL_PAGE,
     YTDLP,
+    TORRENT,
 }
 
 enum class OutputFormat(

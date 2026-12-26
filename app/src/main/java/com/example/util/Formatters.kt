@@ -121,11 +121,33 @@ object Formatters {
 
     fun extractFirstUrl(text: String?): String? {
         if (text.isNullOrBlank()) return null
+        val magnetRegex = Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+        magnetRegex.find(text)?.value?.let { return it }
         val regex = Regex("https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+", RegexOption.IGNORE_CASE)
         return regex.find(text)?.value?.trimEnd('.', ',', ')', ']')
     }
 
+    fun isMagnetUrl(url: String?): Boolean {
+        return url?.trim()?.startsWith("magnet:", ignoreCase = true) == true
+    }
+
+    fun isTorrentUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        if (isMagnetUrl(url)) return true
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return clean.endsWith(".torrent")
+    }
+
+    fun extractMagnetDisplayName(magnetUrl: String): String {
+        val dnMatch = Regex("""[?&]dn=([^&]+)""", RegexOption.IGNORE_CASE).find(magnetUrl)
+        val raw = dnMatch?.groupValues?.get(1)?.let {
+            runCatching { java.net.URLDecoder.decode(it.replace('+', ' '), "UTF-8") }.getOrNull()
+        }
+        return raw?.takeIf { it.isNotBlank() } ?: "Torrent_${System.currentTimeMillis() % 10000}"
+    }
+
     fun extractHostLabel(url: String): String {
+        if (isMagnetUrl(url)) return "BitTorrent"
         val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
             .removePrefix("www.")
             .removePrefix("m.")

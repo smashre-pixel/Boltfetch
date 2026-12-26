@@ -114,6 +114,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW && intent.data?.scheme.equals("magnet", ignoreCase = true)) {
+            val magnetUri = intent.data?.toString()
+            if (!magnetUri.isNullOrBlank()) {
+                viewModel.openAddLinkSheet(prefillUrl = magnetUri, autoInspect = true)
+            }
+            return
+        }
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
             val url = Formatters.extractFirstUrl(sharedText)

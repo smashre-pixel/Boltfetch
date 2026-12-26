@@ -175,7 +175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun inspectLink(rawUrl: String = _linkInput.value) {
         val clean = Formatters.extractFirstUrl(rawUrl)
         if (clean == null) {
-            _inspectState.value = LinkInspectUiState.Error(rawUrl, "Please enter a valid http:// or https:// URL.")
+            _inspectState.value = LinkInspectUiState.Error(rawUrl, "Please enter a valid http://, https://, or magnet: link.")
             return
         }
         _linkInput.value = clean
@@ -255,8 +255,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 startImmediately = true,
             )
             _messages.tryEmit(
-                if (targetSource == SourceKind.YTDLP) "Added to queue • yt-dlp + FFmpeg"
-                else "Added to queue • $chunkCount chunks"
+                when (targetSource) {
+                    SourceKind.TORRENT -> "Added torrent • aria2c DHT/PEX"
+                    SourceKind.YTDLP -> "Added to queue • yt-dlp + FFmpeg"
+                    else -> "Added to queue • $chunkCount chunks"
+                }
             )
         }
     }
@@ -271,20 +274,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val s = settings.value
+        val isTorrent = Formatters.isTorrentUrl(clean)
         val fallbackName = customName.ifBlank {
-            val seg = android.net.Uri.parse(clean).lastPathSegment.orEmpty()
-            Formatters.sanitizeFileName(seg, fallbackExt = if (clean.contains(".m3u8")) "ts" else "mp4")
+            when {
+                Formatters.isMagnetUrl(clean) -> Formatters.sanitizeFileName(
+                    Formatters.extractMagnetDisplayName(clean),
+                    fallbackExt = "",
+                )
+                else -> {
+                    val seg = android.net.Uri.parse(clean).lastPathSegment.orEmpty()
+                    Formatters.sanitizeFileName(
+                        seg,
+                        fallbackExt = if (clean.contains(".m3u8")) "ts" else "mp4",
+                    )
+                }
+            }
         }
-        val sourceKind = if (clean.contains(".m3u8", ignoreCase = true)) SourceKind.HLS_STREAM else SourceKind.DIRECT
+        val sourceKind = when {
+            isTorrent -> SourceKind.TORRENT
+            clean.contains(".m3u8", ignoreCase = true) -> SourceKind.HLS_STREAM
+            else -> SourceKind.DIRECT
+        }
         _selectedTab.value = AppTab.QUEUE
         _showLinkSheet.value = false
         viewModelScope.launch {
             engine.enqueueDownload(
                 url = clean,
                 fileName = fallbackName,
-                mimeType = Formatters.guessMimeType(fallbackName),
+                mimeType = if (isTorrent) "application/x-bittorrent" else Formatters.guessMimeType(fallbackName),
                 sourceKind = sourceKind,
-                resolutionLabel = "Source",
+                resolutionLabel = if (isTorrent) "Torrent" else "Source",
                 outputFormat = OutputFormat.ORIGINAL,
                 totalBytes = -1L,
                 supportsRanges = true,
@@ -292,7 +311,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 dualNetworkEnabled = s.dualNetworkEnabled,
                 startImmediately = true,
             )
-            _messages.tryEmit("Started chunked download")
+            _messages.tryEmit(if (isTorrent) "Started torrent download" else "Started chunked download")
         }
     }
 

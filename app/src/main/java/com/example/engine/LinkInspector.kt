@@ -29,8 +29,43 @@ class LinkInspector(
 
     suspend fun inspect(rawInput: String): Result<InspectedLink> = withContext(Dispatchers.IO) {
         val url = Formatters.extractFirstUrl(rawInput)
-            ?: return@withContext Result.failure(IllegalArgumentException("Enter a valid http:// or https:// link"))
+            ?: return@withContext Result.failure(IllegalArgumentException("Enter a valid http://, https://, or magnet: link"))
         try {
+            if (Formatters.isTorrentUrl(url)) {
+                val displayName = if (Formatters.isMagnetUrl(url)) {
+                    Formatters.extractMagnetDisplayName(url)
+                } else {
+                    val seg = runCatching {
+                        URLDecoder.decode(Uri.parse(url).lastPathSegment.orEmpty(), "UTF-8")
+                    }.getOrDefault("")
+                    seg.substringBeforeLast(".torrent").ifBlank { "Torrent_${System.currentTimeMillis() % 10000}" }
+                }
+                val fileName = Formatters.sanitizeFileName(displayName, fallbackExt = "")
+                return@withContext Result.success(
+                    InspectedLink(
+                        originalUrl = url,
+                        resolvedUrl = url,
+                        title = displayName,
+                        fileName = fileName,
+                        mimeType = "application/x-bittorrent",
+                        mediaKind = MediaKind.ARCHIVE,
+                        sourceKind = SourceKind.TORRENT,
+                        totalBytes = -1L,
+                        supportsRanges = true,
+                        hostLabel = "BitTorrent",
+                        variants = listOf(
+                            MediaVariant(
+                                id = "torrent_source",
+                                url = url,
+                                label = "Torrent",
+                                mimeType = "application/x-bittorrent",
+                                sourceKind = SourceKind.TORRENT,
+                            )
+                        ),
+                        notice = "BitTorrent via bundled aria2c (DHT + PEX + public trackers).",
+                    )
+                )
+            }
             val lower = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
             if (lower.endsWith(".m3u8") || url.contains(".m3u8", ignoreCase = true)) {
                 return@withContext Result.success(inspectHlsPlaylist(url, referer = null))

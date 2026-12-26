@@ -53,6 +53,7 @@ class ChunkedDownloadEngine(
     private val networkManager: DualNetworkManager,
     private val linkInspector: LinkInspector,
     private val youtubeDLEngine: YoutubeDLEngine,
+    private val torrentEngine: TorrentEngine,
     private val settingsRepository: SettingsRepository,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -215,6 +216,7 @@ class ChunkedDownloadEngine(
     fun pauseDownload(id: Long) {
         activeJobs.remove(id)?.cancel()
         youtubeDLEngine.cancel("bf_$id")
+        torrentEngine.cancel(id)
         scope.launch {
             val entity = dao.getDownload(id) ?: return@launch
             if (entity.status != DownloadStatus.COMPLETED && entity.status != DownloadStatus.CANCELLED) {
@@ -252,6 +254,7 @@ class ChunkedDownloadEngine(
     fun deleteDownload(id: Long, deleteSavedFile: Boolean = false) {
         activeJobs.remove(id)?.cancel()
         youtubeDLEngine.cancel("bf_$id")
+        torrentEngine.deleteTaskFiles(id)
         scope.launch {
             val entity = dao.getDownload(id)
             if (entity != null) {
@@ -320,10 +323,91 @@ class ChunkedDownloadEngine(
         liveTelemetry[id] = tracker
 
         when (entity.sourceKind) {
+            SourceKind.TORRENT -> runTorrentDownload(entity, tracker)
             SourceKind.YTDLP -> runYtdlpDownload(entity, tracker)
             SourceKind.HLS_STREAM -> runHlsDownload(entity, clients, tracker, settings)
             else -> runDirectChunkedDownload(entity, clients, tracker)
         }
+    }
+
+    private suspend fun runTorrentDownload(
+        entity: DownloadEntity,
+        tracker: LiveSpeedTracker,
+    ) {
+        val id = entity.id
+        dao.updateProgress(
+            id, DownloadStatus.PROBING, 0L, entity.totalBytes,
+            0L, 0L, 0L, 0L, 0L, 0, 100, null,
+        )
+
+        var lastEmitMs = 0L
+        val result = torrentEngine.downloadTorrent(
+            taskId = id,
+            target = entity.url,
+            chunkConnections = entity.chunkCount,
+            onProgress = { prog ->
+                val now = System.currentTimeMillis()
+                tracker.lastTotalBps = prog.speedBytesPerSec
+                tracker.lastWifiBps = prog.speedBytesPerSec
+                if (now - lastEmitMs >= 400L || prog.percent >= 100) {
+                    lastEmitMs = now
+                    val total = if (prog.totalBytes > 0L) prog.totalBytes else entity.totalBytes
+                    val done = if (prog.downloadedBytes > 0L) prog.downloadedBytes
+                    else if (total > 0L) (prog.percent / 100.0 * total).toLong() else 0L
+                    scope.launch {
+                        dao.updateProgress(
+                            id = id,
+                            status = if (prog.totalBytes <= 0L && prog.percent == 0) DownloadStatus.PROBING else DownloadStatus.DOWNLOADING,
+                            downloadedBytes = done,
+                            totalBytes = total,
+                            speed = prog.speedBytesPerSec,
+                            wifiSpeed = prog.speedBytesPerSec,
+                            cellularSpeed = 0L,
+                            wifiBytes = done,
+                            cellularBytes = 0L,
+                            completedSegments = prog.percent.coerceIn(0, 100),
+                            totalSegments = 100,
+                            errorMessage = null,
+                        )
+                    }
+                }
+            },
+        )
+
+        result.fold(
+            onSuccess = { dl ->
+                var primarySaved: SavedFileResult? = null
+                for (file in dl.allFiles) {
+                    val mime = Formatters.guessMimeType(file.name)
+                    val safeName = Formatters.sanitizeFileName(file.name, fallbackExt = file.extension.ifBlank { "bin" })
+                    val saved = MediaStoreSaver.saveCompletedFile(context, file, safeName, mime)
+                    if (file.absolutePath == dl.primaryFile.absolutePath) {
+                        primarySaved = saved
+                    }
+                }
+                val mainSaved = primarySaved ?: MediaStoreSaver.saveCompletedFile(
+                    context,
+                    dl.primaryFile,
+                    Formatters.sanitizeFileName(dl.primaryFile.name, fallbackExt = dl.primaryFile.extension.ifBlank { "bin" }),
+                    Formatters.guessMimeType(dl.primaryFile.name),
+                )
+                val mainMime = Formatters.guessMimeType(mainSaved.finalFileName)
+                torrentEngine.deleteTaskFiles(id)
+                dao.markCompleted(
+                    id = id,
+                    status = DownloadStatus.COMPLETED,
+                    savedUri = mainSaved.uriString,
+                    savedDisplayPath = if (dl.allFiles.size > 1) "${mainSaved.displayPath} (+${dl.allFiles.size - 1} files)" else mainSaved.displayPath,
+                    mimeType = mainMime,
+                    mediaKind = Formatters.classifyMediaKind(mainMime, mainSaved.finalFileName),
+                    totalBytes = dl.totalSizeBytes,
+                    downloadedBytes = dl.totalSizeBytes,
+                )
+            },
+            onFailure = { err ->
+                throw IllegalStateException(err.message ?: "Torrent download failed")
+            },
+        )
     }
 
     private suspend fun runYtdlpDownload(

@@ -137,7 +137,7 @@ fun SmartLinkSheet(
                         style = MaterialTheme.typography.headlineSmall,
                     )
                     Text(
-                        text = "Direct URL, HLS stream, or social media link",
+                        text = "Direct URL, HLS, social media, or magnet/torrent",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -159,7 +159,7 @@ fun SmartLinkSheet(
             OutlinedTextField(
                 value = linkInput,
                 onValueChange = onInputChange,
-                placeholder = { Text("https://example.com/video.mp4 or social link") },
+                placeholder = { Text("https://... or magnet:?xt=urn:btih:...") },
                 leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, tint = bolt.wifi) },
                 trailingIcon = {
                     if (linkInput.isNotEmpty()) {
@@ -223,7 +223,7 @@ fun SmartLinkSheet(
                         ) {
                             Text("Supported Sources", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = "Direct files (MP4, MKV, WebM, MP3, M4A, ZIP, PDF), adaptive HLS (.m3u8) playlists with full resolution picking, and social media links via HTML extraction or built-in Sniffer browser.",
+                                text = "Direct files (MP4, MKV, WebM, MP3, M4A, ZIP, PDF), BitTorrent (magnet:? & .torrent via aria2c), adaptive HLS (.m3u8), and social media links via yt-dlp + built-in Sniffer.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -285,20 +285,22 @@ fun SmartLinkSheet(
                                 color = MaterialTheme.colorScheme.error,
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = { onOpenInSniffer(inspectState.url) },
-                                    modifier = Modifier.weight(1f).height(48.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Open in Sniffer")
+                                if (!Formatters.isMagnetUrl(inspectState.url)) {
+                                    Button(
+                                        onClick = { onOpenInSniffer(inspectState.url) },
+                                        modifier = Modifier.weight(1f).height(48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Open in Sniffer")
+                                    }
                                 }
                                 if (!isSocial) {
                                     OutlinedButton(
                                         onClick = { onQuickDownload(inspectState.url) },
                                         modifier = Modifier.height(48.dp),
                                     ) {
-                                        Text("Force")
+                                        Text(if (Formatters.isTorrentUrl(inspectState.url)) "Start Torrent" else "Force")
                                     }
                                 }
                             }
@@ -388,13 +390,22 @@ private fun InspectedConfigurationSection(
                 MetaChip(info.hostLabel.ifBlank { "Link" }, accent = bolt.wifi, container = bolt.wifiContainer)
                 MetaChip(
                     when (info.sourceKind) {
+                        SourceKind.TORRENT -> "BITTORRENT / ARIA2C"
                         SourceKind.YTDLP -> "YT-DLP + FFMPEG"
                         SourceKind.HLS_STREAM -> "HLS STREAM"
                         SourceKind.SOCIAL_PAGE -> "PAGE"
                         SourceKind.DIRECT -> if (info.supportsRanges) "RESUMABLE" else "SINGLE STREAM"
                     },
-                    accent = if (info.supportsRanges || info.sourceKind == SourceKind.YTDLP) bolt.success else bolt.cellular,
-                    container = if (info.supportsRanges || info.sourceKind == SourceKind.YTDLP) bolt.successContainer else bolt.cellularContainer,
+                    accent = when {
+                        info.sourceKind == SourceKind.TORRENT -> bolt.cellular
+                        info.supportsRanges || info.sourceKind == SourceKind.YTDLP -> bolt.success
+                        else -> bolt.cellular
+                    },
+                    container = when {
+                        info.sourceKind == SourceKind.TORRENT -> bolt.cellularContainer
+                        info.supportsRanges || info.sourceKind == SourceKind.YTDLP -> bolt.successContainer
+                        else -> bolt.cellularContainer
+                    },
                 )
                 if (info.totalBytes > 0L) {
                     MetaChip(Formatters.formatBytes(info.totalBytes))
@@ -450,116 +461,119 @@ private fun InspectedConfigurationSection(
         return
     }
 
-    // Mode Selection: Video / Audio / File
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        ModeTab.entries.forEach { tab ->
-            FilterChip(
-                selected = mode == tab,
-                onClick = { mode = tab },
-                label = { Text(tab.label) },
-                leadingIcon = {
-                    Icon(
-                        when (tab) {
-                            ModeTab.VIDEO -> Icons.Rounded.Movie
-                            ModeTab.AUDIO -> Icons.Rounded.AudioFile
-                            ModeTab.FILE -> Icons.Rounded.Download
-                        },
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = bolt.wifiContainer,
-                    selectedLabelColor = bolt.wifi,
-                    selectedLeadingIconColor = bolt.wifi,
-                ),
-                modifier = Modifier.weight(1f).height(48.dp),
-            )
-        }
-    }
-
-    // Resolution / Variant Picker
-    if (info.variants.isNotEmpty() && mode != ModeTab.FILE) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.HighQuality, contentDescription = null, tint = bolt.wifi, modifier = Modifier.size(17.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Resolution / Quality", style = MaterialTheme.typography.titleSmall)
+    val isTorrent = info.sourceKind == SourceKind.TORRENT
+    if (!isTorrent) {
+        // Mode Selection: Video / Audio / File
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ModeTab.entries.forEach { tab ->
+                FilterChip(
+                    selected = mode == tab,
+                    onClick = { mode = tab },
+                    label = { Text(tab.label) },
+                    leadingIcon = {
+                        Icon(
+                            when (tab) {
+                                ModeTab.VIDEO -> Icons.Rounded.Movie
+                                ModeTab.AUDIO -> Icons.Rounded.AudioFile
+                                ModeTab.FILE -> Icons.Rounded.Download
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = bolt.wifiContainer,
+                        selectedLabelColor = bolt.wifi,
+                        selectedLeadingIconColor = bolt.wifi,
+                    ),
+                    modifier = Modifier.weight(1f).height(48.dp),
+                )
             }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                info.variants.forEach { variant ->
-                    val active = selectedVariant?.id == variant.id
-                    FilterChip(
-                        selected = active,
-                        onClick = { selectedVariant = variant },
-                        label = {
-                            Column(modifier = Modifier.padding(vertical = 2.dp)) {
-                                Text(variant.label, style = MaterialTheme.typography.labelLarge)
-                                val sub = when {
-                                    variant.bandwidthBps > 0L -> Formatters.formatBitrate(variant.bandwidthBps)
-                                    variant.estimatedSizeBytes > 0L -> Formatters.formatBytes(variant.estimatedSizeBytes)
-                                    variant.isAudioOnly -> "Audio stream"
-                                    else -> "Direct"
+        }
+
+        // Resolution / Variant Picker
+        if (info.variants.isNotEmpty() && mode != ModeTab.FILE) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.HighQuality, contentDescription = null, tint = bolt.wifi, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Resolution / Quality", style = MaterialTheme.typography.titleSmall)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    info.variants.forEach { variant ->
+                        val active = selectedVariant?.id == variant.id
+                        FilterChip(
+                            selected = active,
+                            onClick = { selectedVariant = variant },
+                            label = {
+                                Column(modifier = Modifier.padding(vertical = 2.dp)) {
+                                    Text(variant.label, style = MaterialTheme.typography.labelLarge)
+                                    val sub = when {
+                                        variant.bandwidthBps > 0L -> Formatters.formatBitrate(variant.bandwidthBps)
+                                        variant.estimatedSizeBytes > 0L -> Formatters.formatBytes(variant.estimatedSizeBytes)
+                                        variant.isAudioOnly -> "Audio stream"
+                                        else -> "Direct"
+                                    }
+                                    Text(sub, style = MonoMetricSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                Text(sub, style = MonoMetricSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = bolt.wifiContainer,
-                            selectedLabelColor = bolt.wifi,
-                        ),
-                    )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = bolt.wifiContainer,
+                                selectedLabelColor = bolt.wifi,
+                            ),
+                        )
+                    }
                 }
             }
         }
-    }
 
-    // Format Picker
-    val formatOptions = when (mode) {
-        ModeTab.VIDEO -> listOf(OutputFormat.ORIGINAL, OutputFormat.MP4, OutputFormat.MKV, OutputFormat.WEBM)
-        ModeTab.AUDIO -> listOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV, OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG)
-        ModeTab.FILE -> listOf(OutputFormat.ORIGINAL)
-    }
-    if (formatOptions.size > 1) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Output Format", style = MaterialTheme.typography.titleSmall)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                formatOptions.forEach { fmt ->
-                    val isExtracted = info.sourceKind != SourceKind.YTDLP &&
-                        fmt in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
-                        info.mediaKind == MediaKind.VIDEO
-                    val isFfmpeg = info.sourceKind == SourceKind.YTDLP && mode == ModeTab.AUDIO
-                    FilterChip(
-                        selected = selectedFormat == fmt,
-                        onClick = { selectedFormat = fmt },
-                        label = {
-                            Column(modifier = Modifier.padding(vertical = 2.dp)) {
-                                Text(fmt.label, style = MaterialTheme.typography.labelLarge)
-                                if (isFfmpeg) {
-                                    Text("FFmpeg", style = MonoMetricSmall, color = bolt.success)
-                                } else if (isExtracted) {
-                                    Text("Extract", style = MonoMetricSmall, color = bolt.cellular)
+        // Format Picker
+        val formatOptions = when (mode) {
+            ModeTab.VIDEO -> listOf(OutputFormat.ORIGINAL, OutputFormat.MP4, OutputFormat.MKV, OutputFormat.WEBM)
+            ModeTab.AUDIO -> listOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV, OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG)
+            ModeTab.FILE -> listOf(OutputFormat.ORIGINAL)
+        }
+        if (formatOptions.size > 1) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Output Format", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    formatOptions.forEach { fmt ->
+                        val isExtracted = info.sourceKind != SourceKind.YTDLP &&
+                            fmt in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
+                            info.mediaKind == MediaKind.VIDEO
+                        val isFfmpeg = info.sourceKind == SourceKind.YTDLP && mode == ModeTab.AUDIO
+                        FilterChip(
+                            selected = selectedFormat == fmt,
+                            onClick = { selectedFormat = fmt },
+                            label = {
+                                Column(modifier = Modifier.padding(vertical = 2.dp)) {
+                                    Text(fmt.label, style = MaterialTheme.typography.labelLarge)
+                                    if (isFfmpeg) {
+                                        Text("FFmpeg", style = MonoMetricSmall, color = bolt.success)
+                                    } else if (isExtracted) {
+                                        Text("Extract", style = MonoMetricSmall, color = bolt.cellular)
+                                    }
                                 }
-                            }
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = if (mode == ModeTab.AUDIO) bolt.cellularContainer else bolt.wifiContainer,
-                            selectedLabelColor = if (mode == ModeTab.AUDIO) bolt.cellular else bolt.wifi,
-                        ),
-                    )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = if (mode == ModeTab.AUDIO) bolt.cellularContainer else bolt.wifiContainer,
+                                selectedLabelColor = if (mode == ModeTab.AUDIO) bolt.cellular else bolt.wifi,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -658,7 +672,8 @@ private fun InspectedConfigurationSection(
         Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(8.dp))
         Text(
-            text = "Start Download • ${chunkSlider.roundToInt()} Chunks",
+            text = if (isTorrent) "Start Torrent Download"
+            else "Start Download • ${chunkSlider.roundToInt()} Chunks",
             style = MaterialTheme.typography.labelLarge,
         )
     }
