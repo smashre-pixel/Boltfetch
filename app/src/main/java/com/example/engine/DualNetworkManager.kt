@@ -94,6 +94,34 @@ class DualNetworkManager(context: Context) {
     fun startMonitoring() {
         if (registered) return
         registered = true
+        registerRequests()
+        scanExistingNetworks()
+        refreshStatus()
+    }
+
+    fun rebindNetworks() {
+        if (!registered) {
+            startMonitoring()
+            return
+        }
+        scanExistingNetworks()
+        if (cellularNetwork == null) {
+            runCatching { cm.unregisterNetworkCallback(cellularCallback) }
+            requestCellularNetwork()
+        }
+        if (wifiNetwork == null) {
+            runCatching { cm.unregisterNetworkCallback(wifiCallback) }
+            requestWifiNetwork()
+        }
+        refreshStatus()
+    }
+
+    private fun registerRequests() {
+        requestWifiNetwork()
+        requestCellularNetwork()
+    }
+
+    private fun requestWifiNetwork() {
         runCatching {
             val wifiReq = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -101,14 +129,36 @@ class DualNetworkManager(context: Context) {
                 .build()
             cm.requestNetwork(wifiReq, wifiCallback)
         }
+    }
+
+    private fun requestCellularNetwork() {
         runCatching {
+            // Explicitly request an active cellular interface so Android brings up mobile data alongside Wi-Fi
             val cellReq = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 .build()
             cm.requestNetwork(cellReq, cellularCallback)
         }
-        refreshStatus()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun scanExistingNetworks() {
+        runCatching {
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && wifiNetwork == null) {
+                    wifiNetwork = net
+                    wifiClient = buildBoundClient(net)
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularNetwork == null) {
+                    cellularNetwork = net
+                    cellularClient = buildBoundClient(net)
+                }
+            }
+        }
     }
 
     fun stopMonitoring() {
@@ -121,6 +171,10 @@ class DualNetworkManager(context: Context) {
     fun getDefaultClient(): OkHttpClient = defaultClient
 
     fun getActiveClients(dualEnabled: Boolean, wifiOnly: Boolean): List<BoundClient> {
+        // Ensure we pick up any newly available Wi-Fi or Cellular network before starting workers
+        if (dualEnabled && (wifiClient == null || cellularClient == null)) {
+            scanExistingNetworks()
+        }
         val list = mutableListOf<BoundClient>()
         val wClient = wifiClient
         val cClient = cellularClient
@@ -129,7 +183,7 @@ class DualNetworkManager(context: Context) {
             if (wClient != null) {
                 list.add(BoundClient(NetworkLane.WIFI, wClient, "Wi-Fi"))
             } else {
-                val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+                val activeCaps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
                 if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
                     list.add(BoundClient(NetworkLane.WIFI, defaultClient, "Wi-Fi"))
                 }
@@ -141,7 +195,7 @@ class DualNetworkManager(context: Context) {
             if (wClient != null) list.add(BoundClient(NetworkLane.WIFI, wClient, "Wi-Fi"))
             if (cClient != null) list.add(BoundClient(NetworkLane.CELLULAR, cClient, "Mobile Data"))
         } else {
-            val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+            val activeCaps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
             when {
                 activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true && wClient != null ->
                     list.add(BoundClient(NetworkLane.WIFI, wClient, "Wi-Fi"))
@@ -182,9 +236,23 @@ class DualNetworkManager(context: Context) {
                 }
             }
         }
-        return defaultClient.newBuilder()
+        // CRITICAL: Each bound network MUST have its own isolated ConnectionPool & Dispatcher
+        // so OkHttp never reuses a Wi-Fi socket for a Cellular request or vice versa.
+        val isolatedDispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 32
+        }
+        val isolatedPool = ConnectionPool(16, 2, TimeUnit.MINUTES)
+        return OkHttpClient.Builder()
+            .dispatcher(isolatedDispatcher)
+            .connectionPool(isolatedPool)
             .socketFactory(network.socketFactory)
             .dns(networkDns)
+            .connectTimeout(18, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
             .build()
     }
 

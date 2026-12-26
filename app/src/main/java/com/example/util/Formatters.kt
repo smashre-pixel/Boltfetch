@@ -154,10 +154,10 @@ object Formatters {
             .lowercase(Locale.US)
         return when {
             host.contains("youtube") || host.contains("youtu.be") -> "YouTube"
-            host.contains("instagram") -> "Instagram"
+            host.contains("instagram") || host.contains("instagr.am") || host == "ig.me" -> "Instagram"
             host.contains("tiktok") -> "TikTok"
             host.contains("twitter") || host == "x.com" || host.endsWith(".x.com") -> "X / Twitter"
-            host.contains("facebook") || host.contains("fb.watch") -> "Facebook"
+            host.contains("facebook") || host.contains("fb.watch") || host == "fb.com" || host.endsWith(".fb.com") -> "Facebook"
             host.contains("reddit") || host.contains("v.redd.it") -> "Reddit"
             host.contains("vimeo") -> "Vimeo"
             host.contains("twitch") -> "Twitch"
@@ -168,6 +168,10 @@ object Formatters {
             else -> "Web Link"
         }
     }
+
+    fun isYouTubeUrl(url: String): Boolean = extractHostLabel(url) == "YouTube"
+    fun isFacebookUrl(url: String): Boolean = extractHostLabel(url) == "Facebook"
+    fun isInstagramUrl(url: String): Boolean = extractHostLabel(url) == "Instagram"
 
     fun isSocialHost(url: String): Boolean {
         val label = extractHostLabel(url)
@@ -184,6 +188,9 @@ object Formatters {
         return exts.any { clean.endsWith(it) } ||
             url.contains("mime=video", ignoreCase = true) ||
             url.contains("mime=audio", ignoreCase = true) ||
+            url.contains("videoplayback", ignoreCase = true) ||
+            (url.contains("fbcdn.net", ignoreCase = true) && (url.contains(".mp4", true) || url.contains("bytestart", true))) ||
+            (url.contains("cdninstagram.com", ignoreCase = true) && url.contains(".mp4", true)) ||
             url.contains(".m3u8", ignoreCase = true)
     }
 }

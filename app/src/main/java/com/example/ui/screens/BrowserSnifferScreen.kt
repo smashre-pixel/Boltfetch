@@ -158,10 +158,12 @@ fun BrowserSnifferScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         listOf(
+                            "YouTube" to "https://m.youtube.com",
+                            "Instagram" to "https://www.instagram.com",
+                            "Facebook" to "https://m.facebook.com",
+                            "Reddit" to "https://www.reddit.com",
                             "Pexels Video" to "https://www.pexels.com/videos/",
                             "Archive.org" to "https://archive.org/details/movies",
-                            "Reddit" to "https://www.reddit.com",
-                            "Vimeo" to "https://vimeo.com/watch",
                         ).forEach { (label, url) ->
                             AssistChip(
                                 onClick = { navigateTo(url) },
@@ -191,6 +193,10 @@ fun BrowserSnifferScreen(
                         settings.mediaPlaybackRequiresUserGesture = true
                         settings.loadWithOverviewMode = true
                         settings.useWideViewPort = true
+                        runCatching {
+                            android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+                            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        }
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 pageProgress = newProgress
@@ -203,6 +209,10 @@ fun BrowserSnifferScreen(
                         webViewClient = object : WebViewClient() {
                             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                 if (!url.isNullOrBlank()) addressInput = url
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                runCatching { android.webkit.CookieManager.getInstance().flush() }
                             }
 
                             override fun shouldInterceptRequest(

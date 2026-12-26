@@ -1,6 +1,7 @@
 package com.example.engine
 
 import android.content.Context
+import android.net.Uri
 import android.webkit.CookieManager
 import com.example.data.InspectedLink
 import com.example.data.MediaKind
@@ -17,8 +18,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class YtdlpProgress(
     val percent: Float,
@@ -35,12 +39,42 @@ data class YtdlpDownloadResult(
     val sizeBytes: Long,
 )
 
+data class ResolvedStreamPart(
+    val url: String,
+    val headers: Map<String, String>,
+    val mimeType: String,
+    val extension: String,
+    val sizeBytes: Long,
+    val isHls: Boolean,
+)
+
+data class ResolvedMediaStreams(
+    val videoOrPrimary: ResolvedStreamPart,
+    val separateAudio: ResolvedStreamPart? = null,
+    val finalExtension: String,
+)
+
 class YoutubeDLEngine(private val context: Context) {
 
     private val initMutex = Mutex()
     @Volatile private var initialized = false
     @Volatile private var attemptedAutoUpdate = false
+    @Volatile private var attemptedNightlyUpdate = false
     private val workRoot = File(context.filesDir, "ytdlp_work").apply { if (!exists()) mkdirs() }
+    private val cookieFile = File(context.cacheDir, "bf_cookies.txt")
+
+    private val helperHttp = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    companion object {
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        private const val MOBILE_UA = LinkInspector.MOBILE_UA
+    }
 
     suspend fun ensureInitialized(): Boolean = withContext(Dispatchers.IO) {
         if (initialized) return@withContext true
@@ -78,64 +112,30 @@ class YoutubeDLEngine(private val context: Context) {
         runCatching { YoutubeDL.getInstance().version(context) ?: "Bundled" }.getOrDefault("Bundled")
     }
 
-    suspend fun inspect(url: String): Result<InspectedLink> = withContext(Dispatchers.IO) {
+    suspend fun inspect(rawUrl: String): Result<InspectedLink> = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) {
             return@withContext Result.failure(IllegalStateException("yt-dlp engine failed to initialize."))
         }
-        val clientStrategies = listOf(
-            null,
-            "youtube:player_client=android",
-            "youtube:player_client=web_embedded,web,tv",
-        )
+        val url = resolveRedirectsIfNeeded(rawUrl)
+        val strategies = buildInspectStrategies(url)
         var lastError: Exception? = null
-        for (clientArg in clientStrategies) {
+
+        for (strategy in strategies) {
             try {
-                val request = YoutubeDLRequest(url).apply {
+                val request = YoutubeDLRequest(strategy.targetUrl).apply {
                     addOption("--no-playlist")
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--force-ipv4")
                     addOption("--socket-timeout", "20")
                     addOption("--retries", "4")
-                    if (clientArg != null) addOption("--extractor-args", clientArg)
-                    applyBrowserCookiesIfPresent(this, url)
+                    if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
+                    if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
+                    if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
+                    applyNetscapeCookies(this, strategy.targetUrl)
                 }
                 val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
-                val hostLabel = info.extractor?.takeIf { it.isNotBlank() }
-                    ?.replaceFirstChar { it.uppercase(Locale.US) }
-                    ?: Formatters.extractHostLabel(url)
-
-                val rawTitle = info.title?.takeIf { it.isNotBlank() } ?: "$hostLabel Video"
-                val ext = info.ext?.takeIf { it.isNotBlank() } ?: "mp4"
-                val fileName = Formatters.sanitizeFileName(rawTitle, fallbackExt = ext)
-
-                val variants = buildSmartVariants(url, info)
-                val durationLabel = if (info.duration > 0) formatDuration(info.duration.toLong()) else ""
-                val uploader = info.uploader?.takeIf { it.isNotBlank() }.orEmpty()
-                val noticeParts = mutableListOf("Powered by yt-dlp + FFmpeg")
-                if (durationLabel.isNotBlank()) noticeParts.add(durationLabel)
-                if (uploader.isNotBlank()) noticeParts.add(uploader)
-                if (variants.size > 1) noticeParts.add("${variants.size} quality options")
-
-                return@withContext Result.success(
-                    InspectedLink(
-                        originalUrl = url,
-                        resolvedUrl = url,
-                        title = rawTitle,
-                        fileName = fileName,
-                        mimeType = Formatters.guessMimeType("file.$ext"),
-                        mediaKind = MediaKind.VIDEO,
-                        sourceKind = SourceKind.YTDLP,
-                        totalBytes = variants.firstOrNull()?.estimatedSizeBytes ?: -1L,
-                        supportsRanges = true,
-                        thumbnailUrl = info.thumbnail?.takeIf { it.isNotBlank() },
-                        hostLabel = hostLabel,
-                        variants = variants,
-                        refererUrl = url,
-                        notice = noticeParts.joinToString(" • "),
-                    )
-                )
+                return@withContext Result.success(buildInspectedLink(url, info))
             } catch (e: Exception) {
                 lastError = e
                 val msg = e.message.orEmpty()
@@ -146,12 +146,115 @@ class YoutubeDLEngine(private val context: Context) {
                 }
             }
         }
-        Result.failure(IllegalStateException(cleanYtdlpError(lastError?.message)))
+
+        // Direct HTML/embed fallback for Facebook & Instagram public reels/videos
+        if (Formatters.isFacebookUrl(url)) {
+            extractFacebookDirectFallback(url)?.let { return@withContext Result.success(it) }
+        }
+        if (Formatters.isInstagramUrl(url)) {
+            extractInstagramDirectFallback(url)?.let { return@withContext Result.success(it) }
+        }
+
+        // Auto-update yt-dlp once on inspect failure (e.g., outdated bundled YouTube/IG/FB extractor)
+        if (!attemptedAutoUpdate) {
+            attemptedAutoUpdate = true
+            runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE) }
+            try {
+                val request = YoutubeDLRequest(url).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("--no-check-certificates")
+                    addOption("--geo-bypass")
+                    addOption("--user-agent", DESKTOP_UA)
+                    applyNetscapeCookies(this, url)
+                }
+                val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
+                return@withContext Result.success(buildInspectedLink(url, info))
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        Result.failure(IllegalStateException(cleanYtdlpError(url, lastError?.message)))
+    }
+
+    /**
+     * Resolves direct downloadable HTTP(S) media stream URL(s) + headers so BoltFetch's own
+     * ChunkedDownloadEngine can download them in parallel byte-range chunks across BOTH
+     * Wi-Fi and Mobile Data simultaneously.
+     */
+    suspend fun extractDirectStreams(
+        rawUrl: String,
+        formatSelector: String,
+        outputFormat: OutputFormat,
+    ): Result<ResolvedMediaStreams> = withContext(Dispatchers.IO) {
+        if (!ensureInitialized()) {
+            return@withContext Result.failure(IllegalStateException("yt-dlp not initialized"))
+        }
+        val url = resolveRedirectsIfNeeded(rawUrl)
+        val isAudioTarget = outputFormat in setOf(
+            OutputFormat.MP3, OutputFormat.M4A, OutputFormat.AAC,
+            OutputFormat.WAV, OutputFormat.FLAC, OutputFormat.OGG,
+        )
+        val strategies = buildInspectStrategies(url)
+
+        for (strategy in strategies) {
+            try {
+                val request = YoutubeDLRequest(strategy.targetUrl).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("--no-check-certificates")
+                    addOption("--geo-bypass")
+                    addOption("--socket-timeout", "18")
+                    if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
+                    if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
+                    if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
+                    applyNetscapeCookies(this, strategy.targetUrl)
+                }
+                val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
+                val resolved = pickBestStreams(url, info, formatSelector, outputFormat, isAudioTarget)
+                if (resolved != null) return@withContext Result.success(resolved)
+            } catch (_: Exception) {
+                // Try next strategy
+            }
+        }
+        Result.failure(IllegalStateException("No direct chunkable stream URL resolved."))
+    }
+
+    /**
+     * Muxes separate downloaded video + audio files using bundled FFmpeg binary (fallback when MediaMuxer
+     * cannot handle codec/container combo like VP9/Opus).
+     */
+    suspend fun muxWithFfmpeg(videoFile: File, audioFile: File, outputFile: File): Boolean = withContext(Dispatchers.IO) {
+        if (!ensureInitialized()) return@withContext false
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+        val ffmpegBin = File(nativeDir, "libffmpeg.so")
+        if (!ffmpegBin.exists()) return@withContext false
+        runCatching {
+            val pb = ProcessBuilder(
+                ffmpegBin.absolutePath,
+                "-y",
+                "-i", videoFile.absolutePath,
+                "-i", audioFile.absolutePath,
+                "-c", "copy",
+                "-movflags", "+faststart",
+                outputFile.absolutePath,
+            )
+            pb.redirectErrorStream(true)
+            pb.environment()["LD_LIBRARY_PATH"] = listOfNotNull(
+                nativeDir.absolutePath,
+                pb.environment()["LD_LIBRARY_PATH"],
+            ).joinToString(":")
+            val proc = pb.start()
+            proc.inputStream.bufferedReader().use { it.readText() }
+            val code = proc.waitFor()
+            code == 0 && outputFile.exists() && outputFile.length() > 0L
+        }.getOrDefault(false)
     }
 
     suspend fun executeDownload(
         processId: String,
-        url: String,
+        rawUrl: String,
         desiredFileName: String,
         formatSelector: String,
         outputFormat: OutputFormat,
@@ -161,66 +264,59 @@ class YoutubeDLEngine(private val context: Context) {
         if (!ensureInitialized()) {
             return@withContext Result.failure(IllegalStateException("yt-dlp engine failed to initialize."))
         }
+        val url = resolveRedirectsIfNeeded(rawUrl)
 
         val isAudioTarget = outputFormat in setOf(
-            OutputFormat.MP3,
-            OutputFormat.M4A,
-            OutputFormat.AAC,
-            OutputFormat.WAV,
-            OutputFormat.FLAC,
-            OutputFormat.OGG,
+            OutputFormat.MP3, OutputFormat.M4A, OutputFormat.AAC,
+            OutputFormat.WAV, OutputFormat.FLAC, OutputFormat.OGG,
         )
 
         val progressiveFallback = if (isAudioTarget) {
             "bestaudio/best"
         } else {
             val hMatch = Regex("""height<=(\d+)""").find(formatSelector)?.groupValues?.get(1)
-            if (hMatch != null) "best[height<=$hMatch]/best" else "best"
+            if (hMatch != null) "best[height<=$hMatch][ext=mp4]/best[height<=$hMatch]/best[ext=mp4]/best"
+            else "best[ext=mp4]/best"
         }
 
-        data class Strategy(
-            val clientArg: String?,
-            val selector: String,
-            val clearCache: Boolean,
-            val fragments: Int,
-            val autoUpdateFirst: Boolean = false,
-        )
-
-        val safeFragments = chunkCount.coerceIn(1, 4) // Keep fragment concurrency modest on YouTube to prevent HTTP 403
-        val strategies = listOf(
-            Strategy("youtube:player_client=android", formatSelector.ifBlank { "bestvideo+bestaudio/best" }, false, safeFragments),
-            Strategy("youtube:player_client=web_embedded,web,tv", progressiveFallback, true, 1),
-            Strategy("youtube:player_client=android,ios", progressiveFallback, true, 1, autoUpdateFirst = true),
-        )
-
+        val safeFragments = chunkCount.coerceIn(1, 4)
+        val strategies = buildDownloadStrategies(url, formatSelector, progressiveFallback, isAudioTarget, safeFragments)
         var lastError: Exception? = null
 
         for ((idx, strategy) in strategies.withIndex()) {
-            if (strategy.autoUpdateFirst && !attemptedAutoUpdate) {
-                attemptedAutoUpdate = true
-                onProgress(YtdlpProgress(0f, 0L, -1L, -1L, "Updating yt-dlp extractor..."))
-                runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE) }
+            if (strategy.updateChannel != null) {
+                val shouldRun = if (strategy.updateChannel == YoutubeDL.UpdateChannel.NIGHTLY) {
+                    !attemptedNightlyUpdate.also { attemptedNightlyUpdate = true }
+                } else {
+                    !attemptedAutoUpdate.also { attemptedAutoUpdate = true }
+                }
+                if (shouldRun) {
+                    onProgress(YtdlpProgress(0f, 0L, -1L, -1L, "Updating yt-dlp extractor..."))
+                    runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, strategy.updateChannel) }
+                }
             }
 
             val taskDir = File(workRoot, "task_${processId}_${idx}_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
-                // ALWAYS use safe ASCII temp filename inside taskDir so Bengali/Arabic/Emoji titles never break yt-dlp/ffmpeg
-                val request = YoutubeDLRequest(url).apply {
+                // ALWAYS use safe ASCII temp filename inside taskDir so Unicode titles never break yt-dlp/ffmpeg
+                val request = YoutubeDLRequest(strategy.targetUrl).apply {
                     addOption("--no-playlist")
                     addOption("--no-mtime")
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--force-ipv4")
                     addOption("--newline")
+                    if (strategy.forceIpv4) addOption("--force-ipv4")
                     if (strategy.clearCache) addOption("--rm-cache-dir")
-                    if (strategy.clientArg != null) addOption("--extractor-args", strategy.clientArg)
+                    if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
+                    if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
+                    if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
                     addOption("--concurrent-fragments", strategy.fragments.toString())
-                    addOption("--retries", "12")
-                    addOption("--fragment-retries", "12")
+                    addOption("--retries", "10")
+                    addOption("--fragment-retries", "10")
                     addOption("--file-access-retries", "5")
                     addOption("-o", "${taskDir.absolutePath}/media.%(ext)s")
-                    applyBrowserCookiesIfPresent(this, url)
+                    applyNetscapeCookies(this, strategy.targetUrl)
 
                     if (isAudioTarget) {
                         val audioExt = when (outputFormat) {
@@ -287,15 +383,11 @@ class YoutubeDLEngine(private val context: Context) {
                 lastError = e
                 runCatching { taskDir.deleteRecursively() }
                 val msg = e.message.orEmpty()
-                val shouldRetry = msg.contains("403", ignoreCase = true) ||
-                    msg.contains("429", ignoreCase = true) ||
-                    msg.contains("unable to download video data", ignoreCase = true) ||
-                    msg.contains("fragment", ignoreCase = true) ||
-                    msg.contains("requested format", ignoreCase = true)
-                if (!shouldRetry) break
+                val shouldAbort = msg.contains("Private video", ignoreCase = true) && !Formatters.isInstagramUrl(url)
+                if (shouldAbort) break
             }
         }
-        Result.failure(IllegalStateException(cleanYtdlpError(lastError?.message)))
+        Result.failure(IllegalStateException(cleanYtdlpError(url, lastError?.message)))
     }
 
     fun cancel(processId: String) {
@@ -304,6 +396,385 @@ class YoutubeDLEngine(private val context: Context) {
 
     fun cleanupTaskFile(file: File) {
         runCatching { file.parentFile?.deleteRecursively() }
+    }
+
+    private data class InspectStrategy(
+        val targetUrl: String,
+        val userAgent: String? = null,
+        val referer: String? = null,
+        val extractorArgs: String? = null,
+    )
+
+    private data class DownloadStrategy(
+        val targetUrl: String,
+        val selector: String,
+        val clearCache: Boolean,
+        val fragments: Int,
+        val userAgent: String? = null,
+        val referer: String? = null,
+        val extractorArgs: String? = null,
+        val forceIpv4: Boolean = false,
+        val updateChannel: YoutubeDL.UpdateChannel? = null,
+    )
+
+    private fun buildInspectStrategies(url: String): List<InspectStrategy> = when {
+        Formatters.isYouTubeUrl(url) -> listOf(
+            InspectStrategy(url),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=android_vr"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=ios,mweb"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=tv_embedded,web_safari"),
+        )
+        Formatters.isFacebookUrl(url) -> listOf(
+            InspectStrategy(url, userAgent = DESKTOP_UA, referer = "https://www.facebook.com/"),
+            InspectStrategy(toMobileFacebookUrl(url), userAgent = MOBILE_UA, referer = "https://m.facebook.com/"),
+        )
+        Formatters.isInstagramUrl(url) -> listOf(
+            InspectStrategy(url, userAgent = DESKTOP_UA, referer = "https://www.instagram.com/"),
+            InspectStrategy(url, userAgent = MOBILE_UA, referer = "https://www.instagram.com/"),
+        )
+        else -> listOf(
+            InspectStrategy(url, userAgent = DESKTOP_UA),
+            InspectStrategy(url, userAgent = MOBILE_UA),
+        )
+    }
+
+    private fun buildDownloadStrategies(
+        url: String,
+        formatSelector: String,
+        progressiveFallback: String,
+        isAudioTarget: Boolean,
+        safeFragments: Int,
+    ): List<DownloadStrategy> {
+        val primarySelector = formatSelector.ifBlank {
+            if (isAudioTarget) "bestaudio/best" else "bestvideo+bestaudio/best"
+        }
+        return when {
+            Formatters.isYouTubeUrl(url) -> listOf(
+                DownloadStrategy(url, primarySelector, false, safeFragments),
+                DownloadStrategy(url, primarySelector, false, 2, extractorArgs = "youtube:player_client=android_vr"),
+                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=ios,mweb"),
+                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=tv_embedded,web_safari", updateChannel = YoutubeDL.UpdateChannel.STABLE),
+                DownloadStrategy(url, "best[ext=mp4]/best", true, 1, forceIpv4 = true, updateChannel = YoutubeDL.UpdateChannel.NIGHTLY),
+            )
+            Formatters.isFacebookUrl(url) -> listOf(
+                DownloadStrategy(url, if (isAudioTarget) "bestaudio/best" else "best[ext=mp4]/bestvideo+bestaudio/best", false, safeFragments, userAgent = DESKTOP_UA, referer = "https://www.facebook.com/"),
+                DownloadStrategy(toMobileFacebookUrl(url), progressiveFallback, true, 1, userAgent = MOBILE_UA, referer = "https://m.facebook.com/"),
+                DownloadStrategy(url, "best", true, 1, userAgent = DESKTOP_UA, referer = "https://www.facebook.com/", updateChannel = YoutubeDL.UpdateChannel.STABLE),
+            )
+            Formatters.isInstagramUrl(url) -> listOf(
+                DownloadStrategy(url, if (isAudioTarget) "bestaudio/best" else "best[ext=mp4]/bestvideo+bestaudio/best", false, safeFragments, userAgent = DESKTOP_UA, referer = "https://www.instagram.com/"),
+                DownloadStrategy(url, progressiveFallback, true, 1, userAgent = MOBILE_UA, referer = "https://www.instagram.com/"),
+                DownloadStrategy(url, "best", true, 1, userAgent = DESKTOP_UA, referer = "https://www.instagram.com/", updateChannel = YoutubeDL.UpdateChannel.STABLE),
+            )
+            else -> listOf(
+                DownloadStrategy(url, primarySelector, false, safeFragments, userAgent = DESKTOP_UA),
+                DownloadStrategy(url, progressiveFallback, true, 1, userAgent = MOBILE_UA, updateChannel = YoutubeDL.UpdateChannel.STABLE),
+            )
+        }
+    }
+
+    private fun pickBestStreams(
+        pageUrl: String,
+        info: VideoInfo,
+        formatSelector: String,
+        outputFormat: OutputFormat,
+        isAudioTarget: Boolean,
+    ): ResolvedMediaStreams? {
+        val formats = info.formats.orEmpty().filter { f ->
+            val u = f.url.orEmpty()
+            u.startsWith("http", ignoreCase = true)
+        }
+        if (formats.isEmpty()) return null
+
+        val maxHeight = Regex("""height<=(\d+)""").find(formatSelector)?.groupValues?.get(1)?.toIntOrNull()
+
+        fun buildHeaders(f: VideoFormat): Map<String, String> {
+            val map = linkedMapOf<String, String>()
+            map["User-Agent"] = DESKTOP_UA
+            map["Referer"] = pageUrl
+            val cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+            if (!cookie.isNullOrBlank()) map["Cookie"] = cookie
+            f.httpHeaders?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) map[k] = v }
+            return map
+        }
+
+        fun toPart(f: VideoFormat): ResolvedStreamPart {
+            val u = f.url.orEmpty()
+            val isHls = u.contains(".m3u8", ignoreCase = true) || u.contains("/hls_playlist/", ignoreCase = true)
+            val ext = f.ext?.takeIf { it.isNotBlank() } ?: if (isAudioTarget) "m4a" else "mp4"
+            return ResolvedStreamPart(
+                url = u,
+                headers = buildHeaders(f),
+                mimeType = Formatters.guessMimeType("file.$ext"),
+                extension = ext,
+                sizeBytes = maxOf(f.fileSize, f.fileSizeApproximate).takeIf { it > 0L } ?: -1L,
+                isHls = isHls,
+            )
+        }
+
+        // Skip manifest/HLS/DASH fragments when picking direct byte-range chunkable streams
+        val directFormats = formats.filter { f ->
+            val u = f.url.orEmpty().lowercase(Locale.US)
+            !u.contains(".m3u8") && !u.contains(".mpd") && !u.contains("/hls_playlist/") && !u.contains("manifest.googlevideo.com")
+        }
+
+        if (isAudioTarget) {
+            val bestAudio = directFormats
+                .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
+                .sortedWith(compareByDescending<VideoFormat> { it.ext.equals("m4a", true) }.thenByDescending { it.abr })
+                .firstOrNull()
+                ?: directFormats.filter { it.acodec != "none" }.maxByOrNull { maxOf(it.fileSize, it.fileSizeApproximate) }
+                ?: return null
+            val part = toPart(bestAudio)
+            val targetExt = if (outputFormat != OutputFormat.ORIGINAL && outputFormat.extension.isNotBlank()) {
+                outputFormat.extension
+            } else part.extension
+            return ResolvedMediaStreams(videoOrPrimary = part, separateAudio = null, finalExtension = targetExt)
+        }
+
+        // Prefer combined progressive MP4 first (fastest, zero muxing needed, fully resumable on dual networks!)
+        val combined = directFormats
+            .filter { it.vcodec != "none" && it.acodec != "none" && !it.vcodec.isNullOrBlank() && !it.acodec.isNullOrBlank() }
+            .filter { maxHeight == null || it.height <= maxHeight || it.height == 0 }
+            .sortedWith(
+                compareByDescending<VideoFormat> { it.height }
+                    .thenByDescending { it.ext.equals("mp4", true) }
+                    .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
+            )
+            .firstOrNull()
+
+        val videoOnly = directFormats
+            .filter { it.vcodec != "none" && !it.vcodec.isNullOrBlank() && (it.acodec == "none" || it.acodec.isNullOrBlank()) }
+            .filter { maxHeight == null || it.height <= maxHeight }
+            .sortedWith(
+                compareByDescending<VideoFormat> { it.height }
+                    .thenByDescending { it.ext.equals("mp4", true) }
+                    .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
+            )
+            .firstOrNull()
+
+        // If progressive matches requested resolution (or within one step), use it directly!
+        if (combined != null && (videoOnly == null || combined.height >= videoOnly.height)) {
+            return ResolvedMediaStreams(
+                videoOrPrimary = toPart(combined),
+                separateAudio = null,
+                finalExtension = combined.ext?.takeIf { it.isNotBlank() } ?: "mp4",
+            )
+        }
+
+        if (videoOnly != null) {
+            val bestAudio = directFormats
+                .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
+                .sortedWith(compareByDescending<VideoFormat> { it.ext.equals("m4a", true) }.thenByDescending { it.abr })
+                .firstOrNull()
+            if (bestAudio != null) {
+                return ResolvedMediaStreams(
+                    videoOrPrimary = toPart(videoOnly),
+                    separateAudio = toPart(bestAudio),
+                    finalExtension = if (outputFormat == OutputFormat.MKV) "mkv" else "mp4",
+                )
+            }
+        }
+
+        if (combined != null) {
+            return ResolvedMediaStreams(
+                videoOrPrimary = toPart(combined),
+                separateAudio = null,
+                finalExtension = combined.ext?.takeIf { it.isNotBlank() } ?: "mp4",
+            )
+        }
+        return null
+    }
+
+    private fun buildInspectedLink(url: String, info: VideoInfo): InspectedLink {
+        val hostLabel = info.extractor?.takeIf { it.isNotBlank() }
+            ?.replaceFirstChar { it.uppercase(Locale.US) }
+            ?: Formatters.extractHostLabel(url)
+
+        val rawTitle = info.title?.takeIf { it.isNotBlank() } ?: "$hostLabel Video"
+        val ext = info.ext?.takeIf { it.isNotBlank() } ?: "mp4"
+        val fileName = Formatters.sanitizeFileName(rawTitle, fallbackExt = ext)
+
+        val variants = buildSmartVariants(url, info)
+        val durationLabel = if (info.duration > 0) formatDuration(info.duration.toLong()) else ""
+        val uploader = info.uploader?.takeIf { it.isNotBlank() }.orEmpty()
+        val noticeParts = mutableListOf("Dual-network chunked extraction ready")
+        if (durationLabel.isNotBlank()) noticeParts.add(durationLabel)
+        if (uploader.isNotBlank()) noticeParts.add(uploader)
+        if (variants.size > 1) noticeParts.add("${variants.size} quality options")
+
+        return InspectedLink(
+            originalUrl = url,
+            resolvedUrl = url,
+            title = rawTitle,
+            fileName = fileName,
+            mimeType = Formatters.guessMimeType("file.$ext"),
+            mediaKind = MediaKind.VIDEO,
+            sourceKind = SourceKind.YTDLP,
+            totalBytes = variants.firstOrNull()?.estimatedSizeBytes ?: -1L,
+            supportsRanges = true,
+            thumbnailUrl = info.thumbnail?.takeIf { it.isNotBlank() },
+            hostLabel = hostLabel,
+            variants = variants,
+            refererUrl = url,
+            notice = noticeParts.joinToString(" • "),
+        )
+    }
+
+    private fun resolveRedirectsIfNeeded(url: String): String {
+        val needsResolve = url.contains("/share/", ignoreCase = true) ||
+            url.contains("fb.watch", ignoreCase = true) ||
+            url.contains("instagr.am", ignoreCase = true) ||
+            url.contains("ig.me", ignoreCase = true) ||
+            url.contains("vt.tiktok.com", ignoreCase = true) ||
+            url.contains("vm.tiktok.com", ignoreCase = true)
+        if (!needsResolve) return url
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            helperHttp.newCall(req).execute().use { resp ->
+                resp.request.url.toString().ifBlank { url }
+            }
+        }.getOrDefault(url)
+    }
+
+    private fun toMobileFacebookUrl(url: String): String {
+        return url
+            .replace("://www.facebook.com", "://m.facebook.com", ignoreCase = true)
+            .replace("://web.facebook.com", "://m.facebook.com", ignoreCase = true)
+            .replace("://facebook.com", "://m.facebook.com", ignoreCase = true)
+    }
+
+    private fun extractFacebookDirectFallback(url: String): InspectedLink? {
+        val targets = listOf(url, toMobileFacebookUrl(url)).distinct()
+        for (target in targets) {
+            val html = fetchHtmlWithCookies(target, DESKTOP_UA, "https://www.facebook.com/") ?: continue
+            val unescaped = html
+                .replace("\\u0025", "%")
+                .replace("\\u002F", "/")
+                .replace("\\u0026", "&")
+                .replace("\\/", "/")
+                .replace("&amp;", "&")
+
+            val hdUrl = findFirstMatch(
+                unescaped,
+                """"browser_native_hd_url"\s*:\s*"(https?://[^"]+)"""",
+                """"playable_url_quality_hd"\s*:\s*"(https?://[^"]+)"""",
+                """"hd_src"\s*:\s*"(https?://[^"]+)"""",
+            )
+            val sdUrl = findFirstMatch(
+                unescaped,
+                """"browser_native_sd_url"\s*:\s*"(https?://[^"]+)"""",
+                """"playable_url"\s*:\s*"(https?://[^"]+)"""",
+                """"sd_src"\s*:\s*"(https?://[^"]+)"""",
+                """<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?://[^"']+)["']""",
+            )
+            val variants = mutableListOf<MediaVariant>()
+            if (!hdUrl.isNullOrBlank()) {
+                variants.add(MediaVariant("fb_hd", hdUrl, "HD", height = 720, mimeType = "video/mp4", sourceKind = SourceKind.DIRECT))
+            }
+            if (!sdUrl.isNullOrBlank()) {
+                variants.add(MediaVariant("fb_sd", sdUrl, "SD", height = 480, mimeType = "video/mp4", sourceKind = SourceKind.DIRECT))
+            }
+            if (variants.isNotEmpty()) {
+                val title = findFirstMatch(html, """<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""")
+                    ?: "Facebook Video"
+                val thumb = findFirstMatch(html, """<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
+                return InspectedLink(
+                    originalUrl = url,
+                    resolvedUrl = variants.first().url,
+                    title = title,
+                    fileName = Formatters.sanitizeFileName(title, fallbackExt = "mp4"),
+                    mimeType = "video/mp4",
+                    mediaKind = MediaKind.VIDEO,
+                    sourceKind = SourceKind.DIRECT,
+                    totalBytes = -1L,
+                    supportsRanges = true,
+                    thumbnailUrl = thumb,
+                    hostLabel = "Facebook",
+                    variants = variants,
+                    refererUrl = "https://www.facebook.com/",
+                    notice = "Direct Facebook stream extracted • Dual-network chunking enabled",
+                )
+            }
+        }
+        return null
+    }
+
+    private fun extractInstagramDirectFallback(url: String): InspectedLink? {
+        val shortcode = Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1)
+        val candidates = buildList {
+            if (!shortcode.isNullOrBlank()) add("https://www.instagram.com/p/$shortcode/embed/captioned/")
+            add(url)
+        }
+        for (target in candidates) {
+            val html = fetchHtmlWithCookies(target, DESKTOP_UA, "https://www.instagram.com/") ?: continue
+            val unescaped = html
+                .replace("\\u0026", "&")
+                .replace("\\u002F", "/")
+                .replace("\\/", "/")
+                .replace("&amp;", "&")
+
+            val videoUrl = findFirstMatch(
+                unescaped,
+                """"video_url"\s*:\s*"(https?://[^"]+)"""",
+                """"contentUrl"\s*:\s*"(https?://[^"]+\.mp4[^"]*)"""",
+                """<video[^>]+src=["'](https?://[^"']+)["']""",
+                """<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?://[^"']+)["']""",
+            )
+            if (!videoUrl.isNullOrBlank() && videoUrl.startsWith("http")) {
+                val title = findFirstMatch(html, """<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""")
+                    ?: "Instagram Video"
+                val thumb = findFirstMatch(html, """<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
+                return InspectedLink(
+                    originalUrl = url,
+                    resolvedUrl = videoUrl,
+                    title = title,
+                    fileName = Formatters.sanitizeFileName(title, fallbackExt = "mp4"),
+                    mimeType = "video/mp4",
+                    mediaKind = MediaKind.VIDEO,
+                    sourceKind = SourceKind.DIRECT,
+                    totalBytes = -1L,
+                    supportsRanges = true,
+                    thumbnailUrl = thumb,
+                    hostLabel = "Instagram",
+                    variants = listOf(
+                        MediaVariant("ig_direct", videoUrl, "Original Quality", mimeType = "video/mp4", sourceKind = SourceKind.DIRECT)
+                    ),
+                    refererUrl = "https://www.instagram.com/",
+                    notice = "Direct Instagram stream extracted • Dual-network chunking enabled",
+                )
+            }
+        }
+        return null
+    }
+
+    private fun fetchHtmlWithCookies(url: String, ua: String, referer: String): String? = runCatching {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Referer", referer)
+        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        if (!cookie.isNullOrBlank()) reqBuilder.header("Cookie", cookie)
+        helperHttp.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val source = resp.body?.source() ?: return@use null
+            source.request(1_800_000L)
+            val take = minOf(source.buffer.size, 1_800_000L)
+            source.buffer.snapshot(take.toInt()).utf8()
+        }
+    }.getOrNull()
+
+    private fun findFirstMatch(text: String, vararg patterns: String): String? {
+        for (p in patterns) {
+            val m = Regex(p, RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)
+            if (!m.isNullOrBlank()) return m
+        }
+        return null
     }
 
     private fun buildSmartVariants(url: String, info: VideoInfo): List<MediaVariant> {
@@ -362,7 +833,7 @@ class YoutubeDLEngine(private val context: Context) {
                     mimeType = "video/mp4",
                     sourceKind = SourceKind.YTDLP,
                     estimatedSizeBytes = maxOf(info.fileSize, info.fileSizeApproximate).takeIf { it > 0L } ?: -1L,
-                    formatSelector = "bestvideo+bestaudio/best",
+                    formatSelector = "best[ext=mp4]/bestvideo+bestaudio/best",
                 )
             )
         }
@@ -383,10 +854,54 @@ class YoutubeDLEngine(private val context: Context) {
         return variants
     }
 
-    private fun applyBrowserCookiesIfPresent(request: YoutubeDLRequest, url: String) {
-        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        if (!cookie.isNullOrBlank()) {
-            request.addOption("--add-header", "Cookie:$cookie")
+    /**
+     * Exports Android WebView cookies into a valid Netscape cookies.txt file so yt-dlp sends
+     * logged-in Instagram, Facebook, YouTube, and TikTok cookies across redirects.
+     */
+    private fun applyNetscapeCookies(request: YoutubeDLRequest, url: String) {
+        val written = runCatching {
+            val cm = CookieManager.getInstance()
+            cm.flush()
+            val host = Uri.parse(url).host.orEmpty().removePrefix("www.").removePrefix("m.")
+            val targets = linkedSetOf(url)
+            if (host.isNotBlank()) {
+                targets.add("https://$host")
+                targets.add("https://www.$host")
+                if (host.contains("facebook") || host.contains("fb.")) {
+                    targets.add("https://www.facebook.com")
+                    targets.add("https://m.facebook.com")
+                }
+                if (host.contains("instagram") || host.contains("instagr.")) {
+                    targets.add("https://www.instagram.com")
+                }
+                if (host.contains("youtube") || host.contains("youtu.be")) {
+                    targets.add("https://www.youtube.com")
+                }
+            }
+            val lines = linkedSetOf<String>()
+            for (t in targets) {
+                val cookieStr = cm.getCookie(t) ?: continue
+                val domain = Uri.parse(t).host.orEmpty().removePrefix("www.").removePrefix("m.")
+                if (domain.isBlank()) continue
+                val netscapeDomain = ".$domain"
+                cookieStr.split(';').forEach { pair ->
+                    val idx = pair.indexOf('=')
+                    if (idx > 0) {
+                        val name = pair.substring(0, idx).trim()
+                        val value = pair.substring(idx + 1).trim()
+                        if (name.isNotEmpty()) {
+                            lines.add("$netscapeDomain\tTRUE\t/\tTRUE\t2147483647\t$name\t$value")
+                        }
+                    }
+                }
+            }
+            if (lines.isEmpty()) return@runCatching false
+            cookieFile.writeText("# Netscape HTTP Cookie File\n" + lines.joinToString("\n") + "\n")
+            true
+        }.getOrDefault(false)
+
+        if (written && cookieFile.exists() && cookieFile.length() > 30L) {
+            request.addOption("--cookies", cookieFile.absolutePath)
         }
     }
 
@@ -430,19 +945,22 @@ class YoutubeDLEngine(private val context: Context) {
         else String.format(Locale.US, "%d:%02d", m, s)
     }
 
-    private fun cleanYtdlpError(raw: String?): String {
+    private fun cleanYtdlpError(url: String, raw: String?): String {
         val msg = raw.orEmpty().trim()
+        val host = Formatters.extractHostLabel(url)
         return when {
-            msg.contains("Sign in to confirm", ignoreCase = true) ->
-                "Sign-in required. Log in inside the Sniffer tab first, then retry."
+            msg.contains("Sign in to confirm", ignoreCase = true) ||
+                msg.contains("login required", ignoreCase = true) ||
+                msg.contains("empty media response", ignoreCase = true) ->
+                "$host requires login. Sign in inside the Sniffer tab once, then retry."
             msg.contains("HTTP Error 403", ignoreCase = true) || msg.contains("unable to download video data", ignoreCase = true) ->
-                "Blocked by server (HTTP 403). Tap 'Update yt-dlp Engine' in Engine tab, or open in Sniffer."
+                "$host blocked the stream (HTTP 403). Update yt-dlp in Engine tab or open in Sniffer."
             msg.contains("HTTP Error 429", ignoreCase = true) ->
-                "Rate-limited (HTTP 429). Wait a moment or tap 'Update yt-dlp Engine' in Engine tab."
+                "Rate-limited by $host (HTTP 429). Wait a moment or sign in via Sniffer."
             msg.contains("Private video", ignoreCase = true) ->
-                "This video is private or requires login."
+                "This $host video is private or requires login in the Sniffer tab."
             msg.contains("Unsupported URL", ignoreCase = true) ->
-                "Unsupported link — open it in the Sniffer tab to capture the stream."
+                "Unsupported link — open it in the Sniffer tab to capture the video."
             msg.contains("Video unavailable", ignoreCase = true) ->
                 "Video is unavailable or region-locked."
             msg.isNotBlank() -> msg.lines().lastOrNull { it.isNotBlank() }?.take(180) ?: msg.take(180)

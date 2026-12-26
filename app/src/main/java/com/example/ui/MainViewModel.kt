@@ -373,6 +373,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setDualNetworkEnabled(enabled: Boolean) {
+        if (enabled) networkManager.rebindNetworks()
         viewModelScope.launch { settingsRepo.setDualNetworkEnabled(enabled) }
     }
 

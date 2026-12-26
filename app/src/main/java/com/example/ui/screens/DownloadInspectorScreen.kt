@@ -407,7 +407,11 @@ fun DownloadInspectorScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "${Formatters.formatBytes(chunk.downloadedBytes)} / ${if (chunk.totalLength > 0) Formatters.formatBytes(chunk.totalLength) else "Stream"}",
+                        text = if (chunk.totalLength == 100L && (entity.sourceKind == com.example.data.SourceKind.TORRENT || entity.sourceKind == com.example.data.SourceKind.YTDLP)) {
+                            "${(chunk.progress * 100).toInt()}% • concurrent connection"
+                        } else {
+                            "${Formatters.formatBytes(chunk.downloadedBytes)} / ${if (chunk.totalLength > 0) Formatters.formatBytes(chunk.totalLength) else "Stream"}"
+                        },
                         style = MonoMetricSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

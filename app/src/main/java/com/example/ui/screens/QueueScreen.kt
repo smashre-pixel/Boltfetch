@@ -340,8 +340,12 @@ private fun DownloadQueueCard(
                         if (entity.sourceKind == SourceKind.YTDLP && entity.resolutionLabel.isNotBlank()) {
                             MetaChip(entity.resolutionLabel, accent = bolt.wifi, container = bolt.wifiContainer)
                         }
-                        MetaChip("${entity.chunkCount}C")
-                        if (entity.dualNetworkEnabled && entity.cellularBytesDownloaded > 0L) {
+                        MetaChip(
+                            text = if (isDownloading && chunks.isNotEmpty()) {
+                                "${chunks.count { it.status == DownloadStatus.COMPLETED }}/${chunks.size}C"
+                            } else "${entity.chunkCount}C",
+                        )
+                        if (entity.dualNetworkEnabled && (entity.cellularBytesDownloaded > 0L || (isDownloading && entity.cellularSpeedBytesPerSec > 0L))) {
                             MetaChip("WIFI+CELL", accent = bolt.cellular, container = bolt.cellularContainer)
                         }
                     }
@@ -392,7 +396,7 @@ private fun DownloadQueueCard(
                 val leftStatus = when (entity.status) {
                     DownloadStatus.PROBING -> "Probing server..."
                     DownloadStatus.ASSEMBLING -> "Assembling stream..."
-                    DownloadStatus.CONVERTING -> "Extracting audio..."
+                    DownloadStatus.CONVERTING -> "Merging A/V..."
                     DownloadStatus.PAUSED -> "Paused • $pct%"
                     DownloadStatus.FAILED -> entity.errorMessage ?: "Failed"
                     DownloadStatus.COMPLETED -> "Saved • ${Formatters.formatBytes(entity.totalBytes.takeIf { it > 0 } ?: entity.downloadedBytes)}"
@@ -403,6 +407,7 @@ private fun DownloadQueueCard(
                             if (entity.sourceKind == SourceKind.HLS_STREAM) append(" (${entity.completedSegments}/${entity.totalSegments} segs)")
                             else append(" (${entity.completedSegments}%)")
                         }
+                        if (chunks.size > 1) append(" • ${chunks.size} chunks")
                     }
                 }
                 Text(

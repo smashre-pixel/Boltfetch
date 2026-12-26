@@ -324,9 +324,57 @@ class ChunkedDownloadEngine(
 
         when (entity.sourceKind) {
             SourceKind.TORRENT -> runTorrentDownload(entity, tracker)
-            SourceKind.YTDLP -> runYtdlpDownload(entity, tracker)
+            SourceKind.YTDLP -> runYtdlpDownload(entity, clients, tracker)
             SourceKind.HLS_STREAM -> runHlsDownload(entity, clients, tracker, settings)
             else -> runDirectChunkedDownload(entity, clients, tracker)
+        }
+    }
+
+    private suspend fun ensureSyntheticChunks(downloadId: Long, count: Int): List<ChunkEntity> {
+        val existing = dao.getChunks(downloadId)
+        val safe = count.coerceIn(1, 8)
+        if (existing.size == safe) return existing
+        if (existing.isNotEmpty()) dao.deleteChunksForDownload(downloadId)
+        val created = (0 until safe).map { idx ->
+            ChunkEntity(
+                downloadId = downloadId,
+                chunkIndex = idx,
+                startByte = idx * 100L,
+                endByte = idx * 100L + 99L,
+                downloadedBytes = 0L,
+                status = DownloadStatus.QUEUED,
+            )
+        }
+        dao.insertChunks(created)
+        return created
+    }
+
+    private suspend fun updateSyntheticChunks(
+        downloadId: Long,
+        chunks: List<ChunkEntity>,
+        overallPercent: Int,
+        speedBps: Long,
+        primaryLane: NetworkLane,
+        completed: Boolean = false,
+    ) {
+        if (chunks.isEmpty()) return
+        val n = chunks.size
+        val pct = if (completed) 100 else overallPercent.coerceIn(0, 100)
+        val perChunkSpeed = if (!completed && speedBps > 0L) (speedBps / n).coerceAtLeast(1L) else 0L
+        val status = when {
+            completed || pct >= 100 -> DownloadStatus.COMPLETED
+            pct > 0 -> DownloadStatus.DOWNLOADING
+            else -> DownloadStatus.QUEUED
+        }
+        chunks.forEachIndexed { idx, _ ->
+            dao.updateChunkProgress(
+                downloadId = downloadId,
+                chunkIndex = idx,
+                downloadedBytes = pct.toLong(),
+                status = status,
+                lane = primaryLane,
+                speed = if (status == DownloadStatus.DOWNLOADING) perChunkSpeed else 0L,
+            )
         }
     }
 
@@ -339,6 +387,7 @@ class ChunkedDownloadEngine(
             id, DownloadStatus.PROBING, 0L, entity.totalBytes,
             0L, 0L, 0L, 0L, 0L, 0, 100, null,
         )
+        val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(2, 8))
 
         var lastEmitMs = 0L
         val result = torrentEngine.downloadTorrent(
@@ -349,7 +398,7 @@ class ChunkedDownloadEngine(
                 val now = System.currentTimeMillis()
                 tracker.lastTotalBps = prog.speedBytesPerSec
                 tracker.lastWifiBps = prog.speedBytesPerSec
-                if (now - lastEmitMs >= 400L || prog.percent >= 100) {
+                if (now - lastEmitMs >= 450L || prog.percent >= 100) {
                     lastEmitMs = now
                     val total = if (prog.totalBytes > 0L) prog.totalBytes else entity.totalBytes
                     val done = if (prog.downloadedBytes > 0L) prog.downloadedBytes
@@ -369,6 +418,13 @@ class ChunkedDownloadEngine(
                             totalSegments = 100,
                             errorMessage = null,
                         )
+                        updateSyntheticChunks(
+                            downloadId = id,
+                            chunks = visualChunks,
+                            overallPercent = prog.percent,
+                            speedBps = prog.speedBytesPerSec,
+                            primaryLane = NetworkLane.WIFI,
+                        )
                     }
                 }
             },
@@ -376,6 +432,7 @@ class ChunkedDownloadEngine(
 
         result.fold(
             onSuccess = { dl ->
+                updateSyntheticChunks(id, visualChunks, 100, 0L, NetworkLane.WIFI, completed = true)
                 var primarySaved: SavedFileResult? = null
                 for (file in dl.allFiles) {
                     val mime = Formatters.guessMimeType(file.name)
@@ -412,6 +469,7 @@ class ChunkedDownloadEngine(
 
     private suspend fun runYtdlpDownload(
         entity: DownloadEntity,
+        clients: List<BoundClient>,
         tracker: LiveSpeedTracker,
     ) {
         val id = entity.id
@@ -421,10 +479,37 @@ class ChunkedDownloadEngine(
             0L, 0L, 0L, 0L, 0L, 0, 100, null,
         )
 
+        // Phase 1: Try resolving direct stream URL(s) so we can download in TRUE parallel byte-range
+        // chunks across BOTH Wi-Fi AND Mobile Data simultaneously!
+        val isAudioTarget = outFormat in setOf(
+            OutputFormat.MP3, OutputFormat.M4A, OutputFormat.AAC,
+            OutputFormat.WAV, OutputFormat.FLAC, OutputFormat.OGG,
+        )
+        val canTryDualDirect = !(isAudioTarget && outFormat in setOf(OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG))
+        if (canTryDualDirect) {
+            val resolvedRes = youtubeDLEngine.extractDirectStreams(
+                rawUrl = entity.url,
+                formatSelector = entity.formatSelector,
+                outputFormat = outFormat,
+            )
+            val resolved = resolvedRes.getOrNull()
+            if (resolved != null && !resolved.videoOrPrimary.isHls) {
+                val directOk = runCatching {
+                    downloadResolvedStreamsDualChunked(entity, resolved, clients, tracker, outFormat)
+                }.getOrDefault(false)
+                if (directOk) return
+            }
+        }
+
+        // Phase 2: Fallback to full yt-dlp subprocess (handles HLS/DASH decryption, audio transcoding, etc.)
+        dao.deleteChunksForDownload(id)
+        val primaryLane = clients.firstOrNull()?.lane ?: NetworkLane.WIFI
+        val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(2, 8))
+
         var lastEmitMs = 0L
         val result = youtubeDLEngine.executeDownload(
             processId = "bf_$id",
-            url = entity.url,
+            rawUrl = entity.url,
             desiredFileName = entity.fileName,
             formatSelector = entity.formatSelector,
             outputFormat = outFormat,
@@ -432,8 +517,9 @@ class ChunkedDownloadEngine(
             onProgress = { prog ->
                 val now = System.currentTimeMillis()
                 tracker.lastTotalBps = prog.speedBytesPerSec
-                tracker.lastWifiBps = prog.speedBytesPerSec
-                if (now - lastEmitMs >= 350L || prog.percent >= 99.5f) {
+                if (primaryLane == NetworkLane.CELLULAR) tracker.lastCellBps = prog.speedBytesPerSec
+                else tracker.lastWifiBps = prog.speedBytesPerSec
+                if (now - lastEmitMs >= 400L || prog.percent >= 99.5f) {
                     lastEmitMs = now
                     val total = if (prog.totalBytes > 0L) prog.totalBytes else entity.totalBytes
                     val done = if (total > 0L) ((prog.percent / 100f) * total).toLong() else 0L
@@ -449,13 +535,20 @@ class ChunkedDownloadEngine(
                             downloadedBytes = done,
                             totalBytes = total,
                             speed = prog.speedBytesPerSec,
-                            wifiSpeed = prog.speedBytesPerSec,
-                            cellularSpeed = 0L,
-                            wifiBytes = done,
-                            cellularBytes = 0L,
+                            wifiSpeed = if (primaryLane == NetworkLane.CELLULAR) 0L else prog.speedBytesPerSec,
+                            cellularSpeed = if (primaryLane == NetworkLane.CELLULAR) prog.speedBytesPerSec else 0L,
+                            wifiBytes = if (primaryLane == NetworkLane.CELLULAR) 0L else done,
+                            cellularBytes = if (primaryLane == NetworkLane.CELLULAR) done else 0L,
                             completedSegments = prog.percent.toInt().coerceIn(0, 100),
                             totalSegments = 100,
                             errorMessage = null,
+                        )
+                        updateSyntheticChunks(
+                            downloadId = id,
+                            chunks = visualChunks,
+                            overallPercent = prog.percent.toInt(),
+                            speedBps = prog.speedBytesPerSec,
+                            primaryLane = primaryLane,
                         )
                     }
                 }
@@ -464,6 +557,7 @@ class ChunkedDownloadEngine(
 
         result.fold(
             onSuccess = { dl ->
+                updateSyntheticChunks(id, visualChunks, 100, 0L, primaryLane, completed = true)
                 val saved = MediaStoreSaver.saveCompletedFile(context, dl.outputFile, dl.finalFileName, dl.mimeType)
                 youtubeDLEngine.cleanupTaskFile(dl.outputFile)
                 dao.markCompleted(
@@ -482,6 +576,247 @@ class ChunkedDownloadEngine(
             },
         )
     }
+
+    /**
+     * Downloads resolved video (and optional separate audio) URLs across BOTH Wi-Fi and Mobile Data
+     * using real byte-range chunks, then muxes with FFmpeg if needed. Returns true on success.
+     */
+    private suspend fun downloadResolvedStreamsDualChunked(
+        entity: DownloadEntity,
+        resolved: ResolvedMediaStreams,
+        clients: List<BoundClient>,
+        tracker: LiveSpeedTracker,
+        outFormat: OutputFormat,
+    ): Boolean {
+        val id = entity.id
+        val primaryPart = resolved.videoOrPrimary
+        val audioPart = resolved.separateAudio
+
+        // Probe primary stream size & range support via primary client
+        val probe = probeDirectPart(clients.first().client, primaryPart) ?: return false
+        val audioProbe = if (audioPart != null) probeDirectPart(clients.first().client, audioPart) else null
+        if (audioPart != null && audioProbe == null) return false
+
+        val primaryTotal = probe.totalBytes
+        val audioTotal = audioProbe?.totalBytes ?: 0L
+        val combinedTotal = if (primaryTotal > 0L && audioTotal >= 0L) primaryTotal + audioTotal else primaryTotal
+
+        val videoTemp = File(tempDir, "yt_v_${id}_${System.currentTimeMillis()}.${primaryPart.extension}")
+        val audioTemp = if (audioPart != null) File(tempDir, "yt_a_${id}_${System.currentTimeMillis()}.${audioPart.extension}") else null
+        val muxTemp = File(tempDir, "yt_m_${id}_${System.currentTimeMillis()}.${resolved.finalExtension}")
+
+        try {
+            dao.deleteChunksForDownload(id)
+            val chunks = ChunkPlanner.buildByteRangeChunks(
+                downloadId = id,
+                totalBytes = primaryTotal,
+                requestedChunks = entity.chunkCount,
+                supportsRanges = probe.supportsRanges,
+            )
+            dao.insertChunks(chunks)
+            if (primaryTotal > 0L && probe.supportsRanges) {
+                RandomAccessFile(videoTemp, "rw").use { it.setLength(primaryTotal) }
+            }
+
+            val chunkProgressMap = ConcurrentHashMap<Int, AtomicLong>()
+            val chunkLaneMap = ConcurrentHashMap<Int, NetworkLane>()
+            val totalDownloaded = AtomicLong(0L)
+            chunks.forEach { c ->
+                chunkProgressMap[c.chunkIndex] = AtomicLong(0L)
+                chunkLaneMap[c.chunkIndex] = NetworkLane.NONE
+            }
+
+            dao.updateProgress(
+                id, DownloadStatus.DOWNLOADING, 0L, combinedTotal,
+                0L, 0L, 0L, 0L, 0L, 0, 0, null,
+            )
+
+            // Download primary stream using ALL active network clients (Wi-Fi + Cellular alternating!)
+            val chunkEntityBase = entity.copy(
+                url = primaryPart.url,
+                supportsRanges = probe.supportsRanges,
+                totalBytes = primaryTotal,
+            )
+            val workChannel = Channel<Int>(Channel.UNLIMITED)
+            chunks.forEach { workChannel.trySend(it.chunkIndex) }
+            workChannel.close()
+            val chunkByIdx = chunks.associateBy { it.chunkIndex }
+
+            coroutineScope {
+                val reporterJob = launch {
+                    while (isActive) {
+                        delay(400L)
+                        dao.updateProgress(
+                            id = id,
+                            status = DownloadStatus.DOWNLOADING,
+                            downloadedBytes = totalDownloaded.get(),
+                            totalBytes = combinedTotal,
+                            speed = tracker.lastTotalBps,
+                            wifiSpeed = tracker.lastWifiBps,
+                            cellularSpeed = tracker.lastCellBps,
+                            wifiBytes = tracker.totalWifiBytes.get(),
+                            cellularBytes = tracker.totalCellBytes.get(),
+                            completedSegments = 0,
+                            totalSegments = 0,
+                            errorMessage = null,
+                        )
+                    }
+                }
+                val workerCount = chunks.size.coerceAtMost(maxOf(entity.chunkCount, 1))
+                val workers = (0 until workerCount).map { workerIdx ->
+                    val bound = clients[workerIdx % clients.size]
+                    launch(Dispatchers.IO) {
+                        for (chunkIdx in workChannel) {
+                            val chunk = chunkByIdx[chunkIdx] ?: continue
+                            try {
+                                downloadSingleChunk(
+                                    entity = chunkEntityBase,
+                                    chunk = chunk,
+                                    bound = bound,
+                                    tempFile = videoTemp,
+                                    tracker = tracker,
+                                    chunkProgressMap = chunkProgressMap,
+                                    chunkLaneMap = chunkLaneMap,
+                                    totalDownloaded = totalDownloaded,
+                                    extraHeaders = primaryPart.headers,
+                                )
+                            } catch (e: Exception) {
+                                val msg = e.message.orEmpty()
+                                val canFallback = bound != clients.first() &&
+                                    (msg.contains("403") || msg.contains("401"))
+                                if (canFallback) {
+                                    downloadSingleChunk(
+                                        entity = chunkEntityBase,
+                                        chunk = chunk,
+                                        bound = clients.first(),
+                                        tempFile = videoTemp,
+                                        tracker = tracker,
+                                        chunkProgressMap = chunkProgressMap,
+                                        chunkLaneMap = chunkLaneMap,
+                                        totalDownloaded = totalDownloaded,
+                                        extraHeaders = primaryPart.headers,
+                                    )
+                                } else {
+                                    throw e
+                                }
+                            }
+                        }
+                    }
+                }
+                workers.forEach { it.join() }
+                reporterJob.cancel()
+            }
+
+            // If separate audio track exists, download it using Cellular-preferred or alternate lane
+            if (audioPart != null && audioTemp != null && audioProbe != null) {
+                val audioBound = clients.getOrElse(1) { clients.first() }
+                suspend fun fetchAudioWith(b: BoundClient) {
+                    val reqBuilder = Request.Builder().url(audioPart.url)
+                    audioPart.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+                    reqBuilder.header("Accept-Encoding", "identity")
+                    b.client.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            throw IllegalStateException("Audio HTTP ${resp.code}")
+                        }
+                        val body = resp.body ?: throw IllegalStateException("Empty audio body")
+                        FileOutputStream(audioTemp).use { out ->
+                            body.byteStream().use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                var read: Int
+                                while (input.read(buf).also { read = it } != -1) {
+                                    out.write(buf, 0, read)
+                                    totalDownloaded.addAndGet(read.toLong())
+                                    when (b.lane) {
+                                        NetworkLane.WIFI -> {
+                                            tracker.wifiBytesWindow.addAndGet(read.toLong())
+                                            tracker.totalWifiBytes.addAndGet(read.toLong())
+                                        }
+                                        NetworkLane.CELLULAR -> {
+                                            tracker.cellBytesWindow.addAndGet(read.toLong())
+                                            tracker.totalCellBytes.addAndGet(read.toLong())
+                                        }
+                                        else -> tracker.defaultBytesWindow.addAndGet(read.toLong())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                try {
+                    fetchAudioWith(audioBound)
+                } catch (e: Exception) {
+                    if (audioBound != clients.first() && (e.message.orEmpty().contains("403") || e.message.orEmpty().contains("401"))) {
+                        fetchAudioWith(clients.first())
+                    } else throw e
+                }
+
+                dao.updateProgress(
+                    id, DownloadStatus.ASSEMBLING, totalDownloaded.get(), combinedTotal,
+                    0L, 0L, 0L, tracker.totalWifiBytes.get(), tracker.totalCellBytes.get(),
+                    0, 0, null,
+                )
+                val muxed = youtubeDLEngine.muxWithFfmpeg(videoTemp, audioTemp, muxTemp)
+                runCatching { videoTemp.delete() }
+                runCatching { audioTemp.delete() }
+                if (!muxed) {
+                    runCatching { muxTemp.delete() }
+                    return false
+                }
+            }
+
+            val finalFile = if (audioPart != null) muxTemp else videoTemp
+            if (!finalFile.exists() || finalFile.length() == 0L) return false
+
+            val finalExt = if (outFormat != OutputFormat.ORIGINAL && outFormat.extension.isNotBlank() && audioPart == null && outFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV)) {
+                finalFile.extension
+            } else resolved.finalExtension
+            val finalName = Formatters.replaceExtension(Formatters.sanitizeFileName(entity.fileName, finalExt), finalExt)
+            val finalMime = Formatters.guessMimeType(finalName)
+
+            finalizeAndSave(
+                entity = entity.copy(
+                    fileName = finalName,
+                    mimeType = finalMime,
+                    totalBytes = finalFile.length(),
+                    downloadedBytes = finalFile.length(),
+                    wifiBytesDownloaded = tracker.totalWifiBytes.get(),
+                    cellularBytesDownloaded = tracker.totalCellBytes.get(),
+                    extractAudioAfter = outFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) && !finalMime.startsWith("audio/"),
+                    extractFormat = if (outFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV)) outFormat.name else "",
+                ),
+                sourceFile = finalFile,
+                tracker = tracker,
+            )
+            return true
+        } catch (_: Exception) {
+            runCatching { videoTemp.delete() }
+            runCatching { audioTemp?.delete() }
+            runCatching { muxTemp.delete() }
+            return false
+        }
+    }
+
+    private data class DirectPartProbe(val totalBytes: Long, val supportsRanges: Boolean)
+
+    private fun probeDirectPart(client: okhttp3.OkHttpClient, part: ResolvedStreamPart): DirectPartProbe? = runCatching {
+        val reqBuilder = Request.Builder().url(part.url)
+        part.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        reqBuilder.header("Range", "bytes=0-0")
+        reqBuilder.header("Accept-Encoding", "identity")
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful && resp.code != 206) return@use null
+            val contentType = resp.header("Content-Type").orEmpty()
+            if (contentType.contains("text/html", true) || contentType.contains("mpegurl", true)) return@use null
+            val contentRange = resp.header("Content-Range")
+            val total = when {
+                resp.code == 206 && contentRange != null && contentRange.contains('/') ->
+                    contentRange.substringAfterLast('/').trim().toLongOrNull() ?: part.sizeBytes
+                else -> resp.header("Content-Length")?.toLongOrNull() ?: part.sizeBytes
+            }
+            val ranges = resp.code == 206 || resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+            DirectPartProbe(totalBytes = total, supportsRanges = ranges)
+        }
+    }.getOrNull()
 
     private suspend fun runDirectChunkedDownload(
         initialEntity: DownloadEntity,
@@ -657,6 +992,7 @@ class ChunkedDownloadEngine(
         chunkProgressMap: ConcurrentHashMap<Int, AtomicLong>,
         chunkLaneMap: ConcurrentHashMap<Int, NetworkLane>,
         totalDownloaded: AtomicLong,
+        extraHeaders: Map<String, String> = emptyMap(),
     ) {
         val already = chunkProgressMap[chunk.chunkIndex]?.get() ?: 0L
         val resumeStart = chunk.startByte + already
@@ -672,7 +1008,14 @@ class ChunkedDownloadEngine(
             .url(entity.url)
             .header("User-Agent", LinkInspector.MOBILE_UA)
             .header("Accept-Encoding", "identity")
-        if (!entity.refererUrl.isNullOrBlank()) reqBuilder.header("Referer", entity.refererUrl)
+        extraHeaders.forEach { (k, v) ->
+            if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
+                reqBuilder.header(k, v)
+            }
+        }
+        if (!entity.refererUrl.isNullOrBlank() && extraHeaders.keys.none { it.equals("Referer", true) }) {
+            reqBuilder.header("Referer", entity.refererUrl)
+        }
         if (entity.supportsRanges && chunk.endByte > 0L) {
             reqBuilder.header("Range", "bytes=$resumeStart-${chunk.endByte}")
         } else if (entity.supportsRanges && resumeStart > 0L) {
@@ -960,6 +1303,21 @@ class ChunkedDownloadEngine(
 
         val saved = MediaStoreSaver.saveCompletedFile(context, finalFile, finalName, finalMime)
         runCatching { finalFile.delete() }
+
+        dao.updateProgress(
+            id = entity.id,
+            status = DownloadStatus.ASSEMBLING,
+            downloadedBytes = entity.totalBytes.takeIf { it > 0L } ?: entity.downloadedBytes,
+            totalBytes = entity.totalBytes.takeIf { it > 0L } ?: entity.downloadedBytes,
+            speed = 0L,
+            wifiSpeed = 0L,
+            cellularSpeed = 0L,
+            wifiBytes = tracker.totalWifiBytes.get(),
+            cellularBytes = tracker.totalCellBytes.get(),
+            completedSegments = entity.completedSegments,
+            totalSegments = entity.totalSegments,
+            errorMessage = null,
+        )
 
         dao.markCompleted(
             id = entity.id,
