@@ -6,11 +6,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.io.InputStreamReader
+import java.io.BufferedReader
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 data class TorrentProgress(
     val downloadedBytes: Long,
@@ -28,8 +31,9 @@ data class TorrentDownloadResult(
 )
 
 /**
- * Real BitTorrent, Magnet link, and aria2c multi-connection downloader powered by the bundled
- * `libaria2c.so` binary shipped with `io.github.junkfood02.youtubedl-android:aria2c`.
+ * Real BitTorrent, Magnet link, and aria2c downloader powered by the bundled
+ * `libaria2c.so` + extracted `usr/lib` shared libraries from
+ * `io.github.junkfood02.youtubedl-android:aria2c:0.18.1`.
  */
 class TorrentEngine(private val context: Context) {
 
@@ -37,6 +41,14 @@ class TorrentEngine(private val context: Context) {
     @Volatile private var initialized = false
     private val processes = ConcurrentHashMap<Long, Process>()
     private val torrentRoot = File(context.filesDir, "bf_torrents").apply { if (!exists()) mkdirs() }
+    private val aria2StateDir = File(context.filesDir, "bf_aria2_state").apply { if (!exists()) mkdirs() }
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
 
     private val defaultTrackers = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
@@ -47,6 +59,10 @@ class TorrentEngine(private val context: Context) {
         "udp://exodus.desync.com:6969/announce",
         "udp://tracker.dler.org:6969/announce",
         "udp://open.tracker.cl:1337/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://explodie.org:6969/announce",
+        "http://tracker.openbittorrent.com:80/announce",
+        "udp://tracker.moeking.me:6969/announce",
     ).joinToString(",")
 
     suspend fun ensureInitialized(): Boolean = withContext(Dispatchers.IO) {
@@ -63,6 +79,24 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
+    private fun resolveAria2LibPaths(): List<String> {
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val aria2UsrLib = File(
+            context.noBackupFilesDir,
+            "youtubedl-android/packages/aria2c/usr/lib",
+        )
+        // Re-check alternate locations just in case
+        val ytdlUsrLib = File(
+            context.noBackupFilesDir,
+            "youtubedl-android/packages/python/usr/lib",
+        )
+        return buildList {
+            if (aria2UsrLib.exists()) add(aria2UsrLib.absolutePath)
+            if (ytdlUsrLib.exists()) add(ytdlUsrLib.absolutePath)
+            if (!nativeDir.isNullOrBlank()) add(nativeDir)
+        }
+    }
+
     suspend fun downloadTorrent(
         taskId: Long,
         target: String,
@@ -75,21 +109,72 @@ class TorrentEngine(private val context: Context) {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val aria2Bin = File(nativeDir, "libaria2c.so")
         if (!aria2Bin.exists()) {
-            return@withContext Result.failure(IllegalStateException("aria2c native binary not found on this device architecture."))
+            return@withContext Result.failure(IllegalStateException("aria2c binary not found for this device architecture."))
         }
+
+        val aria2UsrLib = File(context.noBackupFilesDir, "youtubedl-android/packages/aria2c/usr/lib")
+        if (!aria2UsrLib.exists() || aria2UsrLib.listFiles().isNullOrEmpty()) {
+            // Force re-init once if extracted shared libs were cleared
+            initialized = false
+            if (!ensureInitialized()) {
+                return@withContext Result.failure(IllegalStateException("aria2c shared libraries missing and could not be extracted."))
+            }
+        }
+        val aria2LibPaths = resolveAria2LibPaths()
 
         val taskDir = File(torrentRoot, "t_$taskId").apply { if (!exists()) mkdirs() }
         val maxConns = chunkConnections.coerceIn(1, 16)
+        val dhtFile = File(aria2StateDir, "dht.dat")
+        val dht6File = File(aria2StateDir, "dht6.dat")
+
+        // For http(s):// .torrent URLs, download the .torrent file via OkHttp first so Android TLS/CA certs work 100%
+        val effectiveTarget = if (target.startsWith("http://", true) || target.startsWith("https://", true)) {
+            val localTorrent = File(taskDir, "source.torrent")
+            val downloaded = runCatching {
+                val req = Request.Builder()
+                    .url(target)
+                    .header("User-Agent", LinkInspector.MOBILE_UA)
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Failed to fetch .torrent file (HTTP ${resp.code})")
+                    val bytes = resp.body?.bytes() ?: throw IllegalStateException("Empty .torrent file")
+                    if (bytes.isEmpty()) throw IllegalStateException("Empty .torrent file")
+                    localTorrent.writeBytes(bytes)
+                    localTorrent.absolutePath
+                }
+            }
+            downloaded.getOrElse { err ->
+                return@withContext Result.failure(IllegalStateException(err.message ?: "Could not download .torrent file"))
+            }
+        } else {
+            target
+        }
 
         try {
             val cmd = mutableListOf(
                 aria2Bin.absolutePath,
                 "--dir=${taskDir.absolutePath}",
                 "--continue=true",
+                // CRITICAL on Android: /etc/resolv.conf does not exist, so c-ares async DNS fails!
+                // Disable async-dns so aria2c uses Android Bionic's system DNS resolver.
+                "--async-dns=false",
                 "--enable-dht=true",
+                "--enable-dht6=true",
+                "--dht-file-path=${dhtFile.absolutePath}",
+                "--dht-file-path6=${dht6File.absolutePath}",
+                "--dht-entry-point=router.bittorrent.com:6881",
+                "--dht-entry-point=dht.transmissionbt.com:6881",
+                "--dht-entry-point6=router.bittorrent.com:6881",
                 "--enable-peer-exchange=true",
                 "--bt-enable-lpd=true",
                 "--bt-tracker=$defaultTrackers",
+                "--bt-tracker-connect-timeout=15",
+                "--bt-tracker-timeout=15",
+                "--bt-require-crypto=false",
+                "--bt-min-crypto-level=plain",
+                "--bt-max-peers=80",
+                "--bt-request-peer-speed-limit=0",
+                "--bt-hash-check-seed=false",
                 "--seed-time=0",
                 "--bt-stop-timeout=300",
                 "--max-connection-per-server=$maxConns",
@@ -102,26 +187,31 @@ class TorrentEngine(private val context: Context) {
                 "--follow-torrent=true",
                 "--file-allocation=none",
                 "--user-agent=${LinkInspector.MOBILE_UA}",
-                target,
+                effectiveTarget,
             )
 
             val pb = ProcessBuilder(cmd)
+            pb.directory(taskDir)
             pb.redirectErrorStream(true)
-            pb.environment()["LD_LIBRARY_PATH"] = listOfNotNull(
-                nativeDir.absolutePath,
-                pb.environment()["LD_LIBRARY_PATH"],
-            ).joinToString(":")
+            val env = pb.environment()
+            // CRITICAL: Include aria2c's unzipped usr/lib (libgnutls, libxml2, libnettle, libc++_shared, libcares, etc.)
+            env["LD_LIBRARY_PATH"] = (aria2LibPaths + listOfNotNull(env["LD_LIBRARY_PATH"]))
+                .distinct()
+                .joinToString(":")
+            env["HOME"] = aria2StateDir.absolutePath
+            env["XDG_CACHE_HOME"] = aria2StateDir.absolutePath
+            env["TMPDIR"] = context.cacheDir.absolutePath
 
             val process = pb.start()
             processes[taskId] = process
 
-            val lastLines = ArrayDeque<String>(12)
+            val lastLines = ArrayDeque<String>(24)
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     val trimmed = line?.trim().orEmpty()
                     if (trimmed.isNotEmpty()) {
-                        if (lastLines.size >= 12) lastLines.removeFirst()
+                        if (lastLines.size >= 24) lastLines.removeFirst()
                         lastLines.addLast(trimmed)
                         parseAria2Progress(trimmed)?.let(onProgress)
                     }
@@ -133,9 +223,19 @@ class TorrentEngine(private val context: Context) {
 
             if (exitCode != 0) {
                 val tail = lastLines.lastOrNull {
-                    it.contains("error", ignoreCase = true) || it.contains("failed", ignoreCase = true)
+                    it.contains("error", ignoreCase = true) ||
+                        it.contains("exception", ignoreCase = true) ||
+                        it.contains("cannot link", ignoreCase = true) ||
+                        it.contains("failed", ignoreCase = true) ||
+                        it.contains("not found", ignoreCase = true)
                 } ?: lastLines.lastOrNull() ?: "Exit code $exitCode"
-                return@withContext Result.failure(IllegalStateException("Torrent/aria2c failed: ${tail.take(160)}"))
+                val friendly = when {
+                    exitCode == 2 -> "Torrent timed out waiting for peers/metadata. Try a torrent with active seeders."
+                    exitCode == 3 -> "Torrent metadata not found via DHT or trackers (no active peers)."
+                    tail.contains("CANNOT LINK", true) -> "Native engine link error: ${tail.take(120)}"
+                    else -> "Torrent error ($exitCode): ${tail.take(160)}"
+                }
+                return@withContext Result.failure(IllegalStateException(friendly))
             }
 
             val downloadedFiles = taskDir.walkTopDown()
@@ -177,8 +277,6 @@ class TorrentEngine(private val context: Context) {
     }
 
     private fun parseAria2Progress(line: String): TorrentProgress? {
-        // Example aria2c line:
-        // [#a1b2c3 12MiB/100MiB(12%) CN:16 DL:3.2MiB ETA:28s]
         if (!line.contains('%') && !line.contains("DL:") && !line.contains("CN:")) return null
         val pct = Regex("""\((\d{1,3})%\)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val peers = Regex("""CN:(\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0

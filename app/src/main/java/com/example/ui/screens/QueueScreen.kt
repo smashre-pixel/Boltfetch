@@ -408,6 +408,9 @@ private fun DownloadQueueCard(
                             else append(" (${entity.completedSegments}%)")
                         }
                         if (chunks.size > 1) append(" • ${chunks.size} chunks")
+                        if (isDownloading && entity.wifiSpeedBytesPerSec > 0L && entity.cellularSpeedBytesPerSec > 0L) {
+                            append(" • W:${Formatters.formatSpeed(entity.wifiSpeedBytesPerSec)} C:${Formatters.formatSpeed(entity.cellularSpeedBytesPerSec)}")
+                        }
                     }
                 }
                 Text(

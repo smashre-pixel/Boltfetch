@@ -631,81 +631,23 @@ class ChunkedDownloadEngine(
                 0L, 0L, 0L, 0L, 0L, 0, 0, null,
             )
 
-            // Download primary stream using ALL active network clients (Wi-Fi + Cellular alternating!)
+            // Download primary stream using TRUE simultaneous Wi-Fi + Cellular worker pools with dynamic tail-splitting!
             val chunkEntityBase = entity.copy(
                 url = primaryPart.url,
                 supportsRanges = probe.supportsRanges,
                 totalBytes = primaryTotal,
             )
-            val workChannel = Channel<Int>(Channel.UNLIMITED)
-            chunks.forEach { workChannel.trySend(it.chunkIndex) }
-            workChannel.close()
-            val chunkByIdx = chunks.associateBy { it.chunkIndex }
-
-            coroutineScope {
-                val reporterJob = launch {
-                    while (isActive) {
-                        delay(400L)
-                        dao.updateProgress(
-                            id = id,
-                            status = DownloadStatus.DOWNLOADING,
-                            downloadedBytes = totalDownloaded.get(),
-                            totalBytes = combinedTotal,
-                            speed = tracker.lastTotalBps,
-                            wifiSpeed = tracker.lastWifiBps,
-                            cellularSpeed = tracker.lastCellBps,
-                            wifiBytes = tracker.totalWifiBytes.get(),
-                            cellularBytes = tracker.totalCellBytes.get(),
-                            completedSegments = 0,
-                            totalSegments = 0,
-                            errorMessage = null,
-                        )
-                    }
-                }
-                val workerCount = chunks.size.coerceAtMost(maxOf(entity.chunkCount, 1))
-                val workers = (0 until workerCount).map { workerIdx ->
-                    val bound = clients[workerIdx % clients.size]
-                    launch(Dispatchers.IO) {
-                        for (chunkIdx in workChannel) {
-                            val chunk = chunkByIdx[chunkIdx] ?: continue
-                            try {
-                                downloadSingleChunk(
-                                    entity = chunkEntityBase,
-                                    chunk = chunk,
-                                    bound = bound,
-                                    tempFile = videoTemp,
-                                    tracker = tracker,
-                                    chunkProgressMap = chunkProgressMap,
-                                    chunkLaneMap = chunkLaneMap,
-                                    totalDownloaded = totalDownloaded,
-                                    extraHeaders = primaryPart.headers,
-                                )
-                            } catch (e: Exception) {
-                                val msg = e.message.orEmpty()
-                                val canFallback = bound != clients.first() &&
-                                    (msg.contains("403") || msg.contains("401"))
-                                if (canFallback) {
-                                    downloadSingleChunk(
-                                        entity = chunkEntityBase,
-                                        chunk = chunk,
-                                        bound = clients.first(),
-                                        tempFile = videoTemp,
-                                        tracker = tracker,
-                                        chunkProgressMap = chunkProgressMap,
-                                        chunkLaneMap = chunkLaneMap,
-                                        totalDownloaded = totalDownloaded,
-                                        extraHeaders = primaryPart.headers,
-                                    )
-                                } else {
-                                    throw e
-                                }
-                            }
-                        }
-                    }
-                }
-                workers.forEach { it.join() }
-                reporterJob.cancel()
-            }
+            runDualBondedWorkLoop(
+                entity = chunkEntityBase,
+                chunks = chunks,
+                clients = clients,
+                tempFile = videoTemp,
+                tracker = tracker,
+                totalBytesForUi = combinedTotal,
+                totalDownloaded = totalDownloaded,
+                extraHeaders = primaryPart.headers,
+                allowSecondary403Fallback = true,
+            )
 
             // If separate audio track exists, download it using Cellular-preferred or alternate lane
             if (audioPart != null && audioTemp != null && audioProbe != null) {
@@ -920,67 +862,363 @@ class ChunkedDownloadEngine(
         val pendingIndices = chunks.filter { it.status != DownloadStatus.COMPLETED }.map { it.chunkIndex }
 
         if (pendingIndices.isNotEmpty()) {
+            val pendingChunks = chunks.filter { it.status != DownloadStatus.COMPLETED }
             dao.updateProgress(
                 id, DownloadStatus.DOWNLOADING, totalDownloaded.get(), totalBytes,
                 0L, 0L, 0L, tracker.totalWifiBytes.get(), tracker.totalCellBytes.get(),
                 0, 0, null,
             )
-
-            // Work-stealing channel distributes chunks across Wi-Fi & Cellular workers
-            val workChannel = Channel<Int>(Channel.UNLIMITED)
-            pendingIndices.forEach { workChannel.trySend(it) }
-            workChannel.close()
-
-            val chunkByIdx = chunks.associateBy { it.chunkIndex }
-
-            coroutineScope {
-                val reporterJob = launch {
-                    while (isActive) {
-                        delay(450L)
-                        dao.updateProgress(
-                            id = id,
-                            status = DownloadStatus.DOWNLOADING,
-                            downloadedBytes = totalDownloaded.get(),
-                            totalBytes = totalBytes,
-                            speed = tracker.lastTotalBps,
-                            wifiSpeed = tracker.lastWifiBps,
-                            cellularSpeed = tracker.lastCellBps,
-                            wifiBytes = tracker.totalWifiBytes.get(),
-                            cellularBytes = tracker.totalCellBytes.get(),
-                            completedSegments = 0,
-                            totalSegments = 0,
-                            errorMessage = null,
-                        )
-                    }
-                }
-
-                // Distribute worker coroutines proportionally across active network lanes
-                val workerCount = pendingIndices.size.coerceAtMost(maxOf(entity.chunkCount, 1))
-                val workers = (0 until workerCount).map { workerIdx ->
-                    val bound = clients[workerIdx % clients.size]
-                    launch(Dispatchers.IO) {
-                        for (chunkIdx in workChannel) {
-                            val chunk = chunkByIdx[chunkIdx] ?: continue
-                            downloadSingleChunk(
-                                entity = entity,
-                                chunk = chunk,
-                                bound = bound,
-                                tempFile = tempFile,
-                                tracker = tracker,
-                                chunkProgressMap = chunkProgressMap,
-                                chunkLaneMap = chunkLaneMap,
-                                totalDownloaded = totalDownloaded,
-                            )
-                        }
-                    }
-                }
-                workers.forEach { it.join() }
-                reporterJob.cancel()
-            }
+            runDualBondedWorkLoop(
+                entity = entity,
+                chunks = pendingChunks,
+                clients = clients,
+                tempFile = tempFile,
+                tracker = tracker,
+                totalBytesForUi = totalBytes,
+                totalDownloaded = totalDownloaded,
+                extraHeaders = emptyMap(),
+                allowSecondary403Fallback = false,
+            )
         }
 
         // Verify completion & finalize
         finalizeAndSave(entity.copy(totalBytes = if (totalBytes > 0L) totalBytes else tempFile.length(), mimeType = mimeType), tempFile, tracker)
+    }
+
+    private class DynamicRangeTask(
+        val dbChunkIndex: Int,
+        val startByte: Long,
+        val initialDownloaded: Long,
+        val endByteRef: AtomicLong,
+        val sharedDbProgress: AtomicLong,
+        val pendingHelpers: AtomicInteger,
+        val isHelper: Boolean,
+        @Volatile var currentLane: NetworkLane = NetworkLane.NONE,
+        @Volatile var done: Boolean = false,
+    ) {
+        val writtenByThisTask = AtomicLong(initialDownloaded)
+    }
+
+    /**
+     * TRUE simultaneous dual-network turbo engine:
+     * - Launches parallel workers on EVERY active network (Wi-Fi AND Mobile Data) at the exact same time.
+     * - Dynamically splits the tail half of any slow in-progress chunk (>= 512 KB left) whenever a faster
+     *   lane becomes idle, keeping BOTH connections saturated to 100% completion with zero corruption.
+     */
+    private suspend fun runDualBondedWorkLoop(
+        entity: DownloadEntity,
+        chunks: List<ChunkEntity>,
+        clients: List<BoundClient>,
+        tempFile: File,
+        tracker: LiveSpeedTracker,
+        totalBytesForUi: Long,
+        totalDownloaded: AtomicLong,
+        extraHeaders: Map<String, String>,
+        allowSecondary403Fallback: Boolean,
+    ) {
+        val minStealBytes = 512L * 1024L
+        val poolLock = Any()
+        val pendingQueue = ArrayDeque<DynamicRangeTask>()
+        val activeTasks = mutableListOf<DynamicRangeTask>()
+
+        chunks.forEach { c ->
+            val sharedProg = AtomicLong(c.downloadedBytes)
+            pendingQueue.addLast(
+                DynamicRangeTask(
+                    dbChunkIndex = c.chunkIndex,
+                    startByte = c.startByte,
+                    initialDownloaded = c.downloadedBytes,
+                    endByteRef = AtomicLong(c.endByte),
+                    sharedDbProgress = sharedProg,
+                    pendingHelpers = AtomicInteger(1),
+                    isHelper = false,
+                    currentLane = c.lastNetworkLane,
+                )
+            )
+        }
+
+        fun takeNextOrSteal(lane: NetworkLane): DynamicRangeTask? = synchronized(poolLock) {
+            if (pendingQueue.isNotEmpty()) {
+                val task = pendingQueue.removeFirst()
+                task.currentLane = lane
+                activeTasks.add(task)
+                return@synchronized task
+            }
+            if (!entity.supportsRanges) return@synchronized null
+            // Find the active task with the largest remaining byte tail and cut it in half!
+            var bestVictim: DynamicRangeTask? = null
+            var bestRemaining = 0L
+            for (candidate in activeTasks) {
+                if (candidate.done) continue
+                val end = candidate.endByteRef.get()
+                if (end <= 0L) continue
+                val rem = synchronized(candidate) {
+                    val curPos = candidate.startByte + candidate.writtenByThisTask.get()
+                    (candidate.endByteRef.get() - curPos + 1L)
+                }
+                if (rem >= minStealBytes && rem > bestRemaining) {
+                    bestRemaining = rem
+                    bestVictim = candidate
+                }
+            }
+            val victim = bestVictim ?: return@synchronized null
+            val stolen = synchronized(victim) {
+                val curPos = victim.startByte + victim.writtenByThisTask.get()
+                val curEnd = victim.endByteRef.get()
+                val rem = curEnd - curPos + 1L
+                if (rem < minStealBytes) return@synchronized null
+                val splitPoint = curPos + (rem / 2L)
+                victim.endByteRef.set(splitPoint - 1L)
+                victim.pendingHelpers.incrementAndGet()
+                DynamicRangeTask(
+                    dbChunkIndex = victim.dbChunkIndex,
+                    startByte = splitPoint,
+                    initialDownloaded = 0L,
+                    endByteRef = AtomicLong(curEnd),
+                    sharedDbProgress = victim.sharedDbProgress,
+                    pendingHelpers = victim.pendingHelpers,
+                    isHelper = true,
+                    currentLane = lane,
+                )
+            }
+            if (stolen != null) activeTasks.add(stolen)
+            stolen
+        }
+
+        fun requeueTask(task: DynamicRangeTask) = synchronized(poolLock) {
+            activeTasks.remove(task)
+            if (!task.done) pendingQueue.addFirst(task)
+        }
+
+        fun finishTask(task: DynamicRangeTask) = synchronized(poolLock) {
+            task.done = true
+            activeTasks.remove(task)
+        }
+
+        val workerBounds = buildList {
+            if (clients.size >= 2) {
+                // TRUE simultaneous bonding: dedicate parallel workers to BOTH Wi-Fi AND Mobile Data!
+                val perLane = (entity.chunkCount / 2).coerceIn(2, 12)
+                repeat(perLane) {
+                    add(clients[0]) // Wi-Fi lane
+                    add(clients[1]) // Cellular lane
+                }
+            } else {
+                val count = maxOf(entity.chunkCount, 1).coerceAtMost(maxOf(chunks.size, 1)).coerceAtMost(16)
+                repeat(count) { add(clients.first()) }
+            }
+        }
+
+        coroutineScope {
+            val reporterJob = launch {
+                while (isActive) {
+                    delay(400L)
+                    dao.updateProgress(
+                        id = entity.id,
+                        status = DownloadStatus.DOWNLOADING,
+                        downloadedBytes = totalDownloaded.get(),
+                        totalBytes = totalBytesForUi,
+                        speed = tracker.lastTotalBps,
+                        wifiSpeed = tracker.lastWifiBps,
+                        cellularSpeed = tracker.lastCellBps,
+                        wifiBytes = tracker.totalWifiBytes.get(),
+                        cellularBytes = tracker.totalCellBytes.get(),
+                        completedSegments = 0,
+                        totalSegments = 0,
+                        errorMessage = null,
+                    )
+                }
+            }
+
+            val workers = workerBounds.map { bound ->
+                launch(Dispatchers.IO) {
+                    var failedSecondaryOnThisWorker = false
+                    while (isActive) {
+                        val effectiveBound = if (failedSecondaryOnThisWorker && allowSecondary403Fallback) clients.first() else bound
+                        val task = takeNextOrSteal(effectiveBound.lane) ?: break
+                        try {
+                            downloadDynamicRangeTask(
+                                entity = entity,
+                                task = task,
+                                bound = effectiveBound,
+                                tempFile = tempFile,
+                                tracker = tracker,
+                                totalDownloaded = totalDownloaded,
+                                extraHeaders = extraHeaders,
+                            )
+                            finishTask(task)
+                        } catch (e: Exception) {
+                            val msg = e.message.orEmpty()
+                            val isAuthReject = msg.contains("403") || msg.contains("401")
+                            if (allowSecondary403Fallback && effectiveBound != clients.first() && isAuthReject) {
+                                failedSecondaryOnThisWorker = true
+                                requeueTask(task)
+                            } else {
+                                finishTask(task)
+                                throw e
+                            }
+                        }
+                    }
+                }
+            }
+            workers.forEach { it.join() }
+            reporterJob.cancel()
+        }
+    }
+
+    private suspend fun downloadDynamicRangeTask(
+        entity: DownloadEntity,
+        task: DynamicRangeTask,
+        bound: BoundClient,
+        tempFile: File,
+        tracker: LiveSpeedTracker,
+        totalDownloaded: AtomicLong,
+        extraHeaders: Map<String, String>,
+    ) {
+        val resumeStart = task.startByte + task.writtenByThisTask.get()
+        val initialEnd = task.endByteRef.get()
+        if (initialEnd > 0L && resumeStart > initialEnd) {
+            if (task.pendingHelpers.decrementAndGet() <= 0) {
+                dao.updateChunkProgress(
+                    entity.id, task.dbChunkIndex, task.sharedDbProgress.get(),
+                    DownloadStatus.COMPLETED, bound.lane, 0L,
+                )
+            }
+            return
+        }
+
+        dao.updateChunkProgress(
+            entity.id, task.dbChunkIndex, task.sharedDbProgress.get(),
+            DownloadStatus.DOWNLOADING, bound.lane, 0L,
+        )
+
+        val reqBuilder = Request.Builder()
+            .url(entity.url)
+            .header("User-Agent", LinkInspector.MOBILE_UA)
+            .header("Accept-Encoding", "identity")
+        extraHeaders.forEach { (k, v) ->
+            if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
+                reqBuilder.header(k, v)
+            }
+        }
+        if (!entity.refererUrl.isNullOrBlank() && extraHeaders.keys.none { it.equals("Referer", true) }) {
+            reqBuilder.header("Referer", entity.refererUrl)
+        }
+        if (entity.supportsRanges && initialEnd > 0L) {
+            reqBuilder.header("Range", "bytes=$resumeStart-$initialEnd")
+        } else if (entity.supportsRanges && resumeStart > 0L) {
+            reqBuilder.header("Range", "bytes=$resumeStart-")
+        }
+
+        var lastPersist = System.currentTimeMillis()
+        var windowBytes = 0L
+        var windowStart = System.currentTimeMillis()
+
+        var attempt = 0
+        while (true) {
+            attempt++
+            val waitMs = bound.client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 429 && attempt <= 2) {
+                    val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 8L) ?: (attempt * 2L)
+                    return@use waitSec * 1000L
+                }
+                if (resp.code == 429) {
+                    throw IllegalStateException("Rate-limited (HTTP 429). Lower chunks to 4–8 and retry.")
+                }
+                if (!resp.isSuccessful && resp.code != 206) {
+                    throw IllegalStateException("Chunk #${task.dbChunkIndex} failed: HTTP ${resp.code}")
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty body for chunk #${task.dbChunkIndex}")
+                val writeBase = if (resp.code == 206) resumeStart else 0L
+                if (resp.code != 206 && task.writtenByThisTask.get() > 0L) {
+                    val reset = task.writtenByThisTask.getAndSet(0L)
+                    totalDownloaded.addAndGet(-reset)
+                    task.sharedDbProgress.addAndGet(-reset)
+                }
+
+                RandomAccessFile(tempFile, "rw").use { raf ->
+                    raf.seek(writeBase)
+                    body.byteStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+
+                            // Check dynamically shrunk upper boundary safely so a stealing lane never overlaps!
+                            val allowed = synchronized(task) {
+                                val end = task.endByteRef.get()
+                                if (end <= 0L) {
+                                    task.writtenByThisTask.addAndGet(read.toLong())
+                                    read
+                                } else {
+                                    val curPos = task.startByte + task.writtenByThisTask.get()
+                                    val remaining = end - curPos + 1L
+                                    if (remaining <= 0L) {
+                                        0
+                                    } else {
+                                        val take = minOf(read.toLong(), remaining).toInt()
+                                        task.writtenByThisTask.addAndGet(take.toLong())
+                                        take
+                                    }
+                                }
+                            }
+                            if (allowed <= 0) break
+
+                            raf.write(buf, 0, allowed)
+                            windowBytes += allowed
+                            val dbDone = task.sharedDbProgress.addAndGet(allowed.toLong())
+                            totalDownloaded.addAndGet(allowed.toLong())
+
+                            when (bound.lane) {
+                                NetworkLane.WIFI -> {
+                                    tracker.wifiBytesWindow.addAndGet(allowed.toLong())
+                                    tracker.totalWifiBytes.addAndGet(allowed.toLong())
+                                }
+                                NetworkLane.CELLULAR -> {
+                                    tracker.cellBytesWindow.addAndGet(allowed.toLong())
+                                    tracker.totalCellBytes.addAndGet(allowed.toLong())
+                                }
+                                else -> tracker.defaultBytesWindow.addAndGet(allowed.toLong())
+                            }
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastPersist >= 350L) {
+                                val elapsedSec = ((now - windowStart).coerceAtLeast(1L)) / 1000.0
+                                val chunkSpeed = (windowBytes / elapsedSec).toLong()
+                                dao.updateChunkProgress(
+                                    entity.id, task.dbChunkIndex, dbDone,
+                                    DownloadStatus.DOWNLOADING, bound.lane, chunkSpeed,
+                                )
+                                lastPersist = now
+                                if (now - windowStart >= 1000L) {
+                                    windowBytes = 0L
+                                    windowStart = now
+                                }
+                            }
+
+                            // Exit immediately if we just reached the dynamically shrunk boundary
+                            val hitSplit = synchronized(task) {
+                                val end = task.endByteRef.get()
+                                end > 0L && (task.startByte + task.writtenByThisTask.get()) > end
+                            }
+                            if (hitSplit) break
+                        }
+                    }
+                }
+                0L
+            }
+            if (waitMs > 0L) delay(waitMs) else break
+        }
+
+        val remainingParts = task.pendingHelpers.decrementAndGet()
+        dao.updateChunkProgress(
+            entity.id,
+            task.dbChunkIndex,
+            task.sharedDbProgress.get(),
+            if (remainingParts <= 0) DownloadStatus.COMPLETED else DownloadStatus.DOWNLOADING,
+            bound.lane,
+            0L,
+        )
     }
 
     private suspend fun downloadSingleChunk(
