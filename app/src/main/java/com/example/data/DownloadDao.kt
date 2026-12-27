@@ -62,6 +62,24 @@ interface DownloadDao {
         speed: Long,
     )
 
+    @Query(
+        """
+        UPDATE chunks
+        SET downloadedBytes = :downloadedBytes,
+            status = :status,
+            lastNetworkLane = :lane,
+            speedBytesPerSec = :speed
+        WHERE downloadId = :downloadId
+        """
+    )
+    suspend fun updateAllChunksProgress(
+        downloadId: Long,
+        downloadedBytes: Long,
+        status: DownloadStatus,
+        lane: NetworkLane,
+        speed: Long,
+    )
+
     @Query("DELETE FROM chunks WHERE downloadId = :downloadId")
     suspend fun deleteChunksForDownload(downloadId: Long)
 

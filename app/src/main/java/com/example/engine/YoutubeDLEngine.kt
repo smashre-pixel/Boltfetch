@@ -279,7 +279,9 @@ class YoutubeDLEngine(private val context: Context) {
             else "best[ext=mp4]/best"
         }
 
-        val safeFragments = chunkCount.coerceIn(1, 32)
+        // Cap Python yt-dlp fragments at 8 to prevent GIL/TLS stalls on mobile carriers;
+        // native OkHttp chunk engine still uses the full 32 parallel connections.
+        val safeFragments = chunkCount.coerceIn(1, 8)
         val strategies = buildDownloadStrategies(url, formatSelector, progressiveFallback, isAudioTarget, safeFragments)
         var lastError: Exception? = null
 
@@ -306,15 +308,17 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
                     addOption("--newline")
+                    addOption("--socket-timeout", "15")
+                    addOption("--http-chunk-size", "10M")
                     if (strategy.forceIpv4) addOption("--force-ipv4")
                     if (strategy.clearCache) addOption("--rm-cache-dir")
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
                     if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
                     if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
                     addOption("--concurrent-fragments", strategy.fragments.toString())
-                    addOption("--retries", "10")
-                    addOption("--fragment-retries", "10")
-                    addOption("--file-access-retries", "5")
+                    addOption("--retries", "6")
+                    addOption("--fragment-retries", "6")
+                    addOption("--file-access-retries", "3")
                     addOption("-o", "${taskDir.absolutePath}/media.%(ext)s")
                     applyNetscapeCookies(this, strategy.targetUrl)
 

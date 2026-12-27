@@ -345,8 +345,12 @@ private fun DownloadQueueCard(
                                 "${chunks.count { it.status == DownloadStatus.COMPLETED }}/${chunks.size}C"
                             } else "${entity.chunkCount}C",
                         )
-                        if (entity.dualNetworkEnabled && (entity.cellularBytesDownloaded > 0L || (isDownloading && entity.cellularSpeedBytesPerSec > 0L))) {
+                        val hasWifiTraffic = entity.wifiBytesDownloaded > 0L || (isDownloading && entity.wifiSpeedBytesPerSec > 0L)
+                        val hasCellTraffic = entity.cellularBytesDownloaded > 0L || (isDownloading && entity.cellularSpeedBytesPerSec > 0L)
+                        if (hasWifiTraffic && hasCellTraffic) {
                             MetaChip("WIFI+CELL", accent = bolt.cellular, container = bolt.cellularContainer)
+                        } else if (hasCellTraffic) {
+                            MetaChip("CELL", accent = bolt.cellular, container = bolt.cellularContainer)
                         }
                     }
                 }

@@ -22,7 +22,7 @@ data class SavedFileResult(
 object MediaStoreSaver {
 
     private const val SUBFOLDER = "BoltFetch"
-    private const val BUFFER_SIZE = 64 * 1024
+    private const val BUFFER_SIZE = 128 * 1024
 
     fun saveCompletedFile(
         context: Context,

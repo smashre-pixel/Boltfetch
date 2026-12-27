@@ -78,8 +78,35 @@ class ChunkedDownloadEngine(
     init {
         scope.launch {
             dao.pauseAllInterrupted()
+            cleanupStaleTempFiles()
         }
         startGlobalSpeedSampler()
+    }
+
+    private suspend fun cleanupStaleTempFiles() {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            // Only remove orphaned temp files that belong to no active/paused download
+            val activePaths = dao.getActiveDownloads().mapNotNull { it.localTempPath.takeIf { p -> p.isNotBlank() } }.toSet()
+            tempDir.listFiles()?.forEach { f ->
+                if (f.lastModified() < cutoff && f.absolutePath !in activePaths) {
+                    if (f.name.startsWith("yt_v_") || f.name.startsWith("yt_a_") || f.name.startsWith("yt_m_")) {
+                        f.deleteRecursively()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureFreeSpace(dir: File?, requiredBytes: Long) {
+        if (dir == null || requiredBytes <= 0L) return
+        val usable = runCatching { dir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+        // Leave a small 16 MB safety margin so Android SQLite/MediaStore stay healthy
+        if (usable < requiredBytes + 16L * 1024L * 1024L) {
+            throw IllegalStateException(
+                "Not enough storage space (${Formatters.formatBytes(usable)} free, need ${Formatters.formatBytes(requiredBytes)})."
+            )
+        }
     }
 
     private fun startGlobalSpeedSampler() {
@@ -90,20 +117,24 @@ class ChunkedDownloadEngine(
                 var globalCell = 0L
                 val now = System.currentTimeMillis()
                 val updatedHistories = mutableMapOf<Long, List<SpeedSample>>()
+                val netSnap = networkManager.networkStatus.value
+                val defaultIsCell = !netSnap.wifiConnected && netSnap.cellularConnected
 
                 liveTelemetry.forEach { (id, tracker) ->
                     if (activeJobs[id]?.isActive == true) {
                         val w = tracker.wifiBytesWindow.getAndSet(0L)
                         val c = tracker.cellBytesWindow.getAndSet(0L)
                         val d = tracker.defaultBytesWindow.getAndSet(0L)
-                        tracker.lastWifiBps = w
-                        tracker.lastCellBps = c
+                        val attributedWifi = w + if (!defaultIsCell) d else 0L
+                        val attributedCell = c + if (defaultIsCell) d else 0L
+                        tracker.lastWifiBps = attributedWifi
+                        tracker.lastCellBps = attributedCell
                         tracker.lastTotalBps = w + c + d
-                        globalWifi += w + (if (c == 0L) d else 0L)
-                        globalCell += c
+                        globalWifi += attributedWifi
+                        globalCell += attributedCell
 
                         val prev = _speedHistories.value[id].orEmpty()
-                        val next = (prev + SpeedSample(now, w + d, c, w + c + d)).takeLast(45)
+                        val next = (prev + SpeedSample(now, attributedWifi, attributedCell, w + c + d)).takeLast(45)
                         updatedHistories[id] = next
                     }
                 }
@@ -367,16 +398,14 @@ class ChunkedDownloadEngine(
             pct > 0 -> DownloadStatus.DOWNLOADING
             else -> DownloadStatus.QUEUED
         }
-        chunks.forEachIndexed { idx, _ ->
-            dao.updateChunkProgress(
-                downloadId = downloadId,
-                chunkIndex = idx,
-                downloadedBytes = pct.toLong(),
-                status = status,
-                lane = primaryLane,
-                speed = if (status == DownloadStatus.DOWNLOADING) perChunkSpeed else 0L,
-            )
-        }
+        // Single batched SQLite UPDATE instead of 32 separate write transactions per tick!
+        dao.updateAllChunksProgress(
+            downloadId = downloadId,
+            downloadedBytes = pct.toLong(),
+            status = status,
+            lane = primaryLane,
+            speed = if (status == DownloadStatus.DOWNLOADING) perChunkSpeed else 0L,
+        )
     }
 
     private suspend fun runTorrentDownload(
@@ -616,6 +645,7 @@ class ChunkedDownloadEngine(
             )
             dao.insertChunks(chunks)
             if (primaryTotal > 0L && probe.supportsRanges) {
+                ensureFreeSpace(videoTemp.parentFile, combinedTotal)
                 RandomAccessFile(videoTemp, "rw").use { it.setLength(primaryTotal) }
             }
 
@@ -650,47 +680,110 @@ class ChunkedDownloadEngine(
                 allowSecondary403Fallback = true,
             )
 
-            // If separate audio track exists, download it using Cellular-preferred or alternate lane
+            // If separate audio track exists, download it WITH live speed/progress updates,
+            // Range resume, and retries so 1080p downloads NEVER freeze at ~83% / 0 KB/s!
             if (audioPart != null && audioTemp != null && audioProbe != null) {
                 val audioBound = clients.getOrElse(1) { clients.first() }
-                suspend fun fetchAudioWith(b: BoundClient) {
-                    val reqBuilder = Request.Builder().url(audioPart.url)
-                    audioPart.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                    reqBuilder.header("Accept-Encoding", "identity")
-                    b.client.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful && resp.code != 206) {
-                            throw IllegalStateException("Audio HTTP ${resp.code}")
-                        }
-                        val body = resp.body ?: throw IllegalStateException("Empty audio body")
-                        FileOutputStream(audioTemp).use { out ->
-                            body.byteStream().use { input ->
-                                val buf = ByteArray(64 * 1024)
-                                var read: Int
-                                while (input.read(buf).also { read = it } != -1) {
-                                    out.write(buf, 0, read)
-                                    totalDownloaded.addAndGet(read.toLong())
-                                    when (b.lane) {
-                                        NetworkLane.WIFI -> {
-                                            tracker.wifiBytesWindow.addAndGet(read.toLong())
-                                            tracker.totalWifiBytes.addAndGet(read.toLong())
-                                        }
-                                        NetworkLane.CELLULAR -> {
-                                            tracker.cellBytesWindow.addAndGet(read.toLong())
-                                            tracker.totalCellBytes.addAndGet(read.toLong())
-                                        }
-                                        else -> tracker.defaultBytesWindow.addAndGet(read.toLong())
-                                    }
-                                }
-                            }
+                val audioDownloaded = AtomicLong(0L)
+                coroutineScope {
+                    val audioReporter = launch {
+                        while (isActive) {
+                            delay(350L)
+                            val doneBytes = totalDownloaded.get()
+                            dao.updateProgress(
+                                id = id,
+                                status = DownloadStatus.DOWNLOADING,
+                                downloadedBytes = doneBytes,
+                                totalBytes = combinedTotal,
+                                speed = tracker.lastTotalBps,
+                                wifiSpeed = tracker.lastWifiBps,
+                                cellularSpeed = tracker.lastCellBps,
+                                wifiBytes = tracker.totalWifiBytes.get(),
+                                cellularBytes = tracker.totalCellBytes.get(),
+                                completedSegments = 0,
+                                totalSegments = 0,
+                                errorMessage = null,
+                            )
                         }
                     }
-                }
-                try {
-                    fetchAudioWith(audioBound)
-                } catch (e: Exception) {
-                    if (audioBound != clients.first() && (e.message.orEmpty().contains("403") || e.message.orEmpty().contains("401"))) {
-                        fetchAudioWith(clients.first())
-                    } else throw e
+
+                    suspend fun fetchAudioWithRetry(initialBound: BoundClient) {
+                        var activeBound = initialBound
+                        var attempt = 0
+                        var lastErr: Exception? = null
+                        while (attempt < 4) {
+                            attempt++
+                            try {
+                                val startOffset = if (audioProbe.supportsRanges) audioDownloaded.get() else 0L
+                                val reqBuilder = Request.Builder().url(audioPart.url)
+                                audioPart.headers.forEach { (k, v) ->
+                                    if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
+                                        reqBuilder.header(k, v)
+                                    }
+                                }
+                                reqBuilder.header("Accept-Encoding", "identity")
+                                if (audioProbe.supportsRanges && startOffset > 0L) {
+                                    reqBuilder.header("Range", "bytes=$startOffset-")
+                                }
+                                activeBound.client.newCall(reqBuilder.build()).execute().use { resp ->
+                                    if ((resp.code == 403 || resp.code == 401) && activeBound != clients.first()) {
+                                        activeBound = clients.first()
+                                        throw IllegalStateException("Audio auth ${resp.code} on secondary lane")
+                                    }
+                                    if (!resp.isSuccessful && resp.code != 206) {
+                                        throw IllegalStateException("Audio HTTP ${resp.code}")
+                                    }
+                                    val body = resp.body ?: throw IllegalStateException("Empty audio body")
+                                    val append = resp.code == 206 && startOffset > 0L
+                                    if (!append && audioDownloaded.get() > 0L) {
+                                        val reset = audioDownloaded.getAndSet(0L)
+                                        totalDownloaded.addAndGet(-reset)
+                                    }
+                                    FileOutputStream(audioTemp, append).use { out ->
+                                        body.byteStream().use { input ->
+                                            val buf = ByteArray(64 * 1024)
+                                            var read: Int
+                                            while (input.read(buf).also { read = it } != -1) {
+                                                out.write(buf, 0, read)
+                                                val n = read.toLong()
+                                                audioDownloaded.addAndGet(n)
+                                                totalDownloaded.addAndGet(n)
+                                                when (activeBound.lane) {
+                                                    NetworkLane.WIFI -> {
+                                                        tracker.wifiBytesWindow.addAndGet(n)
+                                                        tracker.totalWifiBytes.addAndGet(n)
+                                                    }
+                                                    NetworkLane.CELLULAR -> {
+                                                        tracker.cellBytesWindow.addAndGet(n)
+                                                        tracker.totalCellBytes.addAndGet(n)
+                                                    }
+                                                    else -> tracker.defaultBytesWindow.addAndGet(n)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                lastErr = e
+                                if (activeBound != clients.first() &&
+                                    (e.message.orEmpty().contains("403") || e.message.orEmpty().contains("401"))
+                                ) {
+                                    activeBound = clients.first()
+                                }
+                                if (attempt < 4) delay(600L * attempt)
+                            }
+                        }
+                        throw lastErr ?: IllegalStateException("Failed to download audio stream")
+                    }
+
+                    try {
+                        fetchAudioWithRetry(audioBound)
+                    } finally {
+                        audioReporter.cancel()
+                    }
                 }
 
                 dao.updateProgress(
@@ -845,6 +938,7 @@ class ChunkedDownloadEngine(
             dao.insertChunks(chunks)
             // Pre-allocate file size safely if known (helps sparse/direct offset seeking)
             if (totalBytes > 0L && supportsRanges) {
+                ensureFreeSpace(tempFile.parentFile, totalBytes)
                 RandomAccessFile(tempFile, "rw").use { raf ->
                     if (raf.length() < totalBytes) raf.setLength(totalBytes)
                 }
@@ -1155,24 +1249,6 @@ class ChunkedDownloadEngine(
             DownloadStatus.DOWNLOADING, bound.lane, 0L,
         )
 
-        val reqBuilder = Request.Builder()
-            .url(entity.url)
-            .header("User-Agent", LinkInspector.MOBILE_UA)
-            .header("Accept-Encoding", "identity")
-        extraHeaders.forEach { (k, v) ->
-            if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
-                reqBuilder.header(k, v)
-            }
-        }
-        if (!entity.refererUrl.isNullOrBlank() && extraHeaders.keys.none { it.equals("Referer", true) }) {
-            reqBuilder.header("Referer", entity.refererUrl)
-        }
-        if (entity.supportsRanges && initialEnd > 0L) {
-            reqBuilder.header("Range", "bytes=$resumeStart-$initialEnd")
-        } else if (entity.supportsRanges && resumeStart > 0L) {
-            reqBuilder.header("Range", "bytes=$resumeStart-")
-        }
-
         var lastPersist = System.currentTimeMillis()
         var windowBytes = 0L
         var windowStart = System.currentTimeMillis()
@@ -1180,95 +1256,127 @@ class ChunkedDownloadEngine(
         var attempt = 0
         while (true) {
             attempt++
-            val waitMs = bound.client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 429 && attempt <= 2) {
-                    val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 8L) ?: (attempt * 2L)
-                    return@use waitSec * 1000L
-                }
-                if (resp.code == 429) {
-                    throw IllegalStateException("Rate-limited (HTTP 429). Lower chunks to 4–8 and retry.")
-                }
-                if (!resp.isSuccessful && resp.code != 206) {
-                    throw IllegalStateException("Chunk #${task.dbChunkIndex} failed: HTTP ${resp.code}")
-                }
-                val body = resp.body ?: throw IllegalStateException("Empty body for chunk #${task.dbChunkIndex}")
-                val writeBase = if (resp.code == 206) resumeStart else 0L
-                if (resp.code != 206 && task.writtenByThisTask.get() > 0L) {
-                    val reset = task.writtenByThisTask.getAndSet(0L)
-                    totalDownloaded.addAndGet(-reset)
-                    task.sharedDbProgress.addAndGet(-reset)
-                }
+            val currentStart = task.startByte + task.writtenByThisTask.get()
+            val currentEnd = task.endByteRef.get()
+            if (currentEnd > 0L && currentStart > currentEnd) break
 
-                RandomAccessFile(tempFile, "rw").use { raf ->
-                    raf.seek(writeBase)
-                    body.byteStream().use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read == -1) break
+            val reqBuilder = Request.Builder()
+                .url(entity.url)
+                .header("User-Agent", LinkInspector.MOBILE_UA)
+                .header("Accept-Encoding", "identity")
+            extraHeaders.forEach { (k, v) ->
+                if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            if (!entity.refererUrl.isNullOrBlank() && extraHeaders.keys.none { it.equals("Referer", true) }) {
+                reqBuilder.header("Referer", entity.refererUrl)
+            }
+            if (entity.supportsRanges && currentEnd > 0L) {
+                reqBuilder.header("Range", "bytes=$currentStart-$currentEnd")
+            } else if (entity.supportsRanges && currentStart > 0L) {
+                reqBuilder.header("Range", "bytes=$currentStart-")
+            }
 
-                            // Check dynamically shrunk upper boundary safely so a stealing lane never overlaps!
-                            val allowed = synchronized(task) {
-                                val end = task.endByteRef.get()
-                                if (end <= 0L) {
-                                    task.writtenByThisTask.addAndGet(read.toLong())
-                                    read
-                                } else {
-                                    val curPos = task.startByte + task.writtenByThisTask.get()
-                                    val remaining = end - curPos + 1L
-                                    if (remaining <= 0L) {
-                                        0
+            val waitMs = try {
+                bound.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 429 && attempt <= 3) {
+                        val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 8L) ?: (attempt * 2L)
+                        return@use waitSec * 1000L
+                    }
+                    if (resp.code == 429) {
+                        throw IllegalStateException("Rate-limited (HTTP 429). Lower chunks to 4–8 and retry.")
+                    }
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("Chunk #${task.dbChunkIndex} failed: HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Empty body for chunk #${task.dbChunkIndex}")
+                    val writeBase = if (resp.code == 206) currentStart else 0L
+                    if (resp.code != 206 && task.writtenByThisTask.get() > 0L) {
+                        val reset = task.writtenByThisTask.getAndSet(0L)
+                        totalDownloaded.addAndGet(-reset)
+                        task.sharedDbProgress.addAndGet(-reset)
+                    }
+
+                    RandomAccessFile(tempFile, "rw").use { raf ->
+                        raf.seek(writeBase)
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read == -1) break
+
+                                // Check dynamically shrunk upper boundary safely so a stealing lane never overlaps!
+                                val allowed = synchronized(task) {
+                                    val end = task.endByteRef.get()
+                                    if (end <= 0L) {
+                                        task.writtenByThisTask.addAndGet(read.toLong())
+                                        read
                                     } else {
-                                        val take = minOf(read.toLong(), remaining).toInt()
-                                        task.writtenByThisTask.addAndGet(take.toLong())
-                                        take
+                                        val curPos = task.startByte + task.writtenByThisTask.get()
+                                        val remaining = end - curPos + 1L
+                                        if (remaining <= 0L) {
+                                            0
+                                        } else {
+                                            val take = minOf(read.toLong(), remaining).toInt()
+                                            task.writtenByThisTask.addAndGet(take.toLong())
+                                            take
+                                        }
                                     }
                                 }
-                            }
-                            if (allowed <= 0) break
+                                if (allowed <= 0) break
 
-                            raf.write(buf, 0, allowed)
-                            windowBytes += allowed
-                            val dbDone = task.sharedDbProgress.addAndGet(allowed.toLong())
-                            totalDownloaded.addAndGet(allowed.toLong())
+                                raf.write(buf, 0, allowed)
+                                windowBytes += allowed
+                                val dbDone = task.sharedDbProgress.addAndGet(allowed.toLong())
+                                totalDownloaded.addAndGet(allowed.toLong())
 
-                            when (bound.lane) {
-                                NetworkLane.WIFI -> {
-                                    tracker.wifiBytesWindow.addAndGet(allowed.toLong())
-                                    tracker.totalWifiBytes.addAndGet(allowed.toLong())
+                                when (bound.lane) {
+                                    NetworkLane.WIFI -> {
+                                        tracker.wifiBytesWindow.addAndGet(allowed.toLong())
+                                        tracker.totalWifiBytes.addAndGet(allowed.toLong())
+                                    }
+                                    NetworkLane.CELLULAR -> {
+                                        tracker.cellBytesWindow.addAndGet(allowed.toLong())
+                                        tracker.totalCellBytes.addAndGet(allowed.toLong())
+                                    }
+                                    else -> tracker.defaultBytesWindow.addAndGet(allowed.toLong())
                                 }
-                                NetworkLane.CELLULAR -> {
-                                    tracker.cellBytesWindow.addAndGet(allowed.toLong())
-                                    tracker.totalCellBytes.addAndGet(allowed.toLong())
-                                }
-                                else -> tracker.defaultBytesWindow.addAndGet(allowed.toLong())
-                            }
 
-                            val now = System.currentTimeMillis()
-                            if (now - lastPersist >= 350L) {
-                                val elapsedSec = ((now - windowStart).coerceAtLeast(1L)) / 1000.0
-                                val chunkSpeed = (windowBytes / elapsedSec).toLong()
-                                dao.updateChunkProgress(
-                                    entity.id, task.dbChunkIndex, dbDone,
-                                    DownloadStatus.DOWNLOADING, bound.lane, chunkSpeed,
-                                )
-                                lastPersist = now
-                                if (now - windowStart >= 1000L) {
-                                    windowBytes = 0L
-                                    windowStart = now
+                                val now = System.currentTimeMillis()
+                                if (now - lastPersist >= 700L) {
+                                    val elapsedSec = ((now - windowStart).coerceAtLeast(1L)) / 1000.0
+                                    val chunkSpeed = (windowBytes / elapsedSec).toLong()
+                                    dao.updateChunkProgress(
+                                        entity.id, task.dbChunkIndex, dbDone,
+                                        DownloadStatus.DOWNLOADING, bound.lane, chunkSpeed,
+                                    )
+                                    lastPersist = now
+                                    if (now - windowStart >= 1400L) {
+                                        windowBytes = 0L
+                                        windowStart = now
+                                    }
                                 }
-                            }
 
-                            // Exit immediately if we just reached the dynamically shrunk boundary
-                            val hitSplit = synchronized(task) {
-                                val end = task.endByteRef.get()
-                                end > 0L && (task.startByte + task.writtenByThisTask.get()) > end
+                                // Exit immediately if we just reached the dynamically shrunk boundary
+                                val hitSplit = synchronized(task) {
+                                    val end = task.endByteRef.get()
+                                    end > 0L && (task.startByte + task.writtenByThisTask.get()) > end
+                                }
+                                if (hitSplit) break
                             }
-                            if (hitSplit) break
                         }
                     }
+                    0L
                 }
-                0L
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                if (attempt <= 3 && entity.supportsRanges) {
+                    (attempt * 600L)
+                } else {
+                    throw e
+                }
             }
             if (waitMs > 0L) delay(waitMs) else break
         }
