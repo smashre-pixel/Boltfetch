@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -112,9 +115,30 @@ jobs:
           "$BUILD_TOOLS/aapt2" dump badging BoltFetch.apk | grep -E '^(package:|minSdk|targetSdk|native-code:|application:|uses-feature)' || true
           ls -lh BoltFetch.apk
 
-      - name: Upload APK artifact
+      - name: Upload APK artifact (uncompressed ZIP)
         uses: actions/upload-artifact@v4
         with:
           name: BoltFetch-APK
           path: BoltFetch.apk
+          compression-level: 0
           retention-days: 30
+
+      - name: Publish direct BoltFetch.apk to GitHub Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" BoltFetch.apk --clobber
+            gh release edit "$TAG" \
+              --title "BoltFetch Latest APK (v1.2)" \
+              --notes "Tap BoltFetch.apk below to download and install directly (no ZIP extraction needed)." \
+              --latest
+          else
+            gh release create "$TAG" BoltFetch.apk \
+              --title "BoltFetch Latest APK (v1.2)" \
+              --notes "Tap BoltFetch.apk below to download and install directly (no ZIP extraction needed)." \
+              --latest
+          fi
+          echo "Direct APK published at Release tag: $TAG"
