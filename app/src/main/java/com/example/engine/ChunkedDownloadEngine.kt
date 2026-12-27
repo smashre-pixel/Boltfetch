@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -335,7 +336,7 @@ class ChunkedDownloadEngine(
         val clients = networkManager.prepareActiveClients(
             dualEnabled = entity.dualNetworkEnabled && settings.dualNetworkEnabled,
             wifiOnly = settings.wifiOnlyMode,
-            waitForDualMs = 2200L,
+            waitForDualMs = 800L,
         )
         if (clients.isEmpty()) {
             val msg = if (settings.wifiOnlyMode) "Waiting for Wi-Fi connection (Wi-Fi Only mode enabled)."
@@ -622,9 +623,15 @@ class ChunkedDownloadEngine(
         val primaryPart = resolved.videoOrPrimary
         val audioPart = resolved.separateAudio
 
-        // Probe primary stream size & range support via primary client
-        val probe = probeDirectPart(clients.first().client, primaryPart) ?: return false
-        val audioProbe = if (audioPart != null) probeDirectPart(clients.first().client, audioPart) else null
+        // Probe primary video & separate audio streams in PARALLEL to cut start time in half!
+        val (probe, audioProbe) = coroutineScope {
+            val vDef = async(Dispatchers.IO) { probeDirectPart(clients.first().client, primaryPart) }
+            val aDef = if (audioPart != null) {
+                async(Dispatchers.IO) { probeDirectPart(clients.first().client, audioPart) }
+            } else null
+            vDef.await() to aDef?.await()
+        }
+        if (probe == null) return false
         if (audioPart != null && audioProbe == null) return false
 
         val primaryTotal = probe.totalBytes
@@ -1169,7 +1176,7 @@ class ChunkedDownloadEngine(
                 launch(Dispatchers.IO) {
                     val primaryLane = clients.first().lane
                     while (isActive) {
-                        delay(800L)
+                        delay(350L)
                         val live = networkManager.getActiveClients(dualEnabled = true, wifiOnly = false)
                         val secondary = live.firstOrNull { it.lane != primaryLane }
                         if (secondary != null) {

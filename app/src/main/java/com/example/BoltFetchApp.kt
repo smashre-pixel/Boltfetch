@@ -9,7 +9,15 @@ import com.example.engine.LinkInspector
 import com.example.engine.TorrentEngine
 import com.example.engine.YoutubeDLEngine
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
 class BoltFetchApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var database: BoltFetchDatabase
         private set
@@ -43,6 +51,11 @@ class BoltFetchApp : Application() {
             torrentEngine = torrentEngine,
             settingsRepository = settingsRepository,
         )
+        // Pre-warm Python/yt-dlp in background so first link fetch feels instant
+        appScope.launch {
+            delay(800L)
+            youtubeDLEngine.ensureInitialized()
+        }
     }
 
     override fun onTerminate() {

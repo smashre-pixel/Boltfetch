@@ -96,6 +96,7 @@ class DualNetworkManager(private val context: Context) {
         }
 
         override fun onUnavailable() {
+            cellularCallbackActive = false
             cellularUnavailableReason = if (!isMobileDataEnabled()) {
                 "Enable Mobile Data in Android settings"
             } else {
@@ -122,6 +123,8 @@ class DualNetworkManager(private val context: Context) {
     }
 
     @Volatile private var lastRebindMs = 0L
+    @Volatile private var wifiCallbackActive = false
+    @Volatile private var cellularCallbackActive = false
 
     fun rebindNetworks() {
         if (!registered) {
@@ -132,12 +135,12 @@ class DualNetworkManager(private val context: Context) {
         val now = System.currentTimeMillis()
         if (now - lastRebindMs >= 3000L) {
             lastRebindMs = now
-            if (cellularNetwork == null) {
-                runCatching { cm.unregisterNetworkCallback(cellularCallback) }
+            // CRITICAL: NEVER unregister a healthy pending requestNetwork() while Android is waking
+            // the cellular radio — only re-request if it failed/unavailable or wasn't registered yet.
+            if (cellularNetwork == null && !cellularCallbackActive) {
                 requestCellularNetwork()
             }
-            if (wifiNetwork == null) {
-                runCatching { cm.unregisterNetworkCallback(wifiCallback) }
+            if (wifiNetwork == null && !wifiCallbackActive) {
                 requestWifiNetwork()
             }
         }
@@ -156,6 +159,9 @@ class DualNetworkManager(private val context: Context) {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
             cm.requestNetwork(wifiReq, wifiCallback)
+            wifiCallbackActive = true
+        }.onFailure {
+            wifiCallbackActive = false
         }
     }
 
@@ -169,6 +175,7 @@ class DualNetworkManager(private val context: Context) {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 .build()
             cm.requestNetwork(cellReq, cellularCallback)
+            cellularCallbackActive = true
         }.onFailure {
             runCatching {
                 val fallbackReq = NetworkRequest.Builder()
@@ -176,43 +183,50 @@ class DualNetworkManager(private val context: Context) {
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build()
                 cm.requestNetwork(fallbackReq, cellularCallback)
+                cellularCallbackActive = true
             }.onFailure { err ->
+                cellularCallbackActive = false
                 cellularUnavailableReason = err.message ?: "Dual radio request denied by OS"
             }
         }
     }
 
     fun isMobileDataEnabled(): Boolean {
+        // Official Android API (API 26+) handles dual-SIM / eSIM accurately
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val tm = runCatching { context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager }.getOrNull()
+            val byApi = runCatching { tm?.isDataEnabled }.getOrNull()
+            if (byApi != null) return byApi
+        }
         val cr = context.contentResolver
         val global = runCatching { Settings.Global.getInt(cr, "mobile_data", -1) }.getOrDefault(-1)
         if (global == 1) return true
         if (global == 0) {
-            // Dual-SIM devices sometimes store per-SIM toggle in mobile_data1 / mobile_data2
+            val sim0 = runCatching { Settings.Global.getInt(cr, "mobile_data0", 0) }.getOrDefault(0)
             val sim1 = runCatching { Settings.Global.getInt(cr, "mobile_data1", 0) }.getOrDefault(0)
             val sim2 = runCatching { Settings.Global.getInt(cr, "mobile_data2", 0) }.getOrDefault(0)
-            return sim1 == 1 || sim2 == 1
+            return sim0 == 1 || sim1 == 1 || sim2 == 1
         }
-        val tm = runCatching { context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager }.getOrNull()
-        return runCatching { tm?.isDataEnabled == true }.getOrDefault(true)
+        return true
     }
 
     /**
-     * Re-requests cellular radio when dual boost is ON and waits briefly so Android can wake
-     * Mobile Data BEFORE chunk workers start, allowing both radios to download from byte 0.
+     * Ensures cellular request is active and waits briefly (default 800ms) for instant dual start;
+     * if Android takes longer to wake the modem, downloads begin immediately and boosterWatcher
+     * attaches Mobile Data mid-download the moment it connects.
      */
     suspend fun prepareActiveClients(
         dualEnabled: Boolean,
         wifiOnly: Boolean,
-        waitForDualMs: Long = 2200L,
+        waitForDualMs: Long = 800L,
     ): List<BoundClient> {
         if (dualEnabled && !wifiOnly) {
             rebindNetworks()
-            val canExpectDual = isMobileDataEnabled()
-            if (canExpectDual) {
+            if ((wifiClient == null || cellularClient == null) && isMobileDataEnabled()) {
                 var elapsed = 0L
                 while ((wifiClient == null || cellularClient == null) && elapsed < waitForDualMs) {
-                    delay(150L)
-                    elapsed += 150L
+                    delay(100L)
+                    elapsed += 100L
                     scanExistingNetworks()
                 }
             }
@@ -242,6 +256,8 @@ class DualNetworkManager(private val context: Context) {
     fun stopMonitoring() {
         if (!registered) return
         registered = false
+        wifiCallbackActive = false
+        cellularCallbackActive = false
         runCatching { cm.unregisterNetworkCallback(wifiCallback) }
         runCatching { cm.unregisterNetworkCallback(cellularCallback) }
     }

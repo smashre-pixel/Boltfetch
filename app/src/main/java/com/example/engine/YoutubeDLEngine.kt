@@ -22,6 +22,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class YtdlpProgress(
@@ -62,6 +63,24 @@ class YoutubeDLEngine(private val context: Context) {
     @Volatile private var attemptedNightlyUpdate = false
     private val workRoot = File(context.filesDir, "ytdlp_work").apply { if (!exists()) mkdirs() }
     private val cookieFile = File(context.cacheDir, "bf_cookies.txt")
+    private data class CachedVideoInfo(val info: VideoInfo, val cachedAtMs: Long)
+    private val infoCache = ConcurrentHashMap<String, CachedVideoInfo>()
+    private val infoCacheTtlMs = 5 * 60 * 1000L
+
+    private fun cacheVideoInfo(rawUrl: String, resolvedUrl: String, info: VideoInfo) {
+        val entry = CachedVideoInfo(info, System.currentTimeMillis())
+        infoCache[rawUrl.trim()] = entry
+        infoCache[resolvedUrl.trim()] = entry
+    }
+
+    private fun getCachedVideoInfo(url: String): VideoInfo? {
+        val entry = infoCache[url.trim()] ?: return null
+        if (System.currentTimeMillis() - entry.cachedAtMs > infoCacheTtlMs) {
+            infoCache.remove(url.trim())
+            return null
+        }
+        return entry.info
+    }
 
     private val helperHttp = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -127,14 +146,15 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--socket-timeout", "20")
-                    addOption("--retries", "4")
+                    addOption("--socket-timeout", "10")
+                    addOption("--retries", "2")
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
                     if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
                     if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
                     applyNetscapeCookies(this, strategy.targetUrl)
                 }
                 val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
+                cacheVideoInfo(rawUrl, url, info)
                 return@withContext Result.success(buildInspectedLink(url, info))
             } catch (e: Exception) {
                 lastError = e
@@ -169,6 +189,7 @@ class YoutubeDLEngine(private val context: Context) {
                     applyNetscapeCookies(this, url)
                 }
                 val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
+                cacheVideoInfo(rawUrl, url, info)
                 return@withContext Result.success(buildInspectedLink(url, info))
             } catch (e: Exception) {
                 lastError = e
@@ -196,6 +217,14 @@ class YoutubeDLEngine(private val context: Context) {
             OutputFormat.MP3, OutputFormat.M4A, OutputFormat.AAC,
             OutputFormat.WAV, OutputFormat.FLAC, OutputFormat.OGG,
         )
+
+        // FAST PATH: Reuse VideoInfo just fetched during inspect() — skips a full 5–8s Python spawn!
+        (getCachedVideoInfo(rawUrl) ?: getCachedVideoInfo(url))?.let { cached ->
+            pickBestStreams(url, cached, formatSelector, outputFormat, isAudioTarget)?.let {
+                return@withContext Result.success(it)
+            }
+        }
+
         val strategies = buildInspectStrategies(url)
 
         for (strategy in strategies) {
@@ -205,13 +234,15 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--socket-timeout", "18")
+                    addOption("--socket-timeout", "10")
+                    addOption("--retries", "2")
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
                     if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
                     if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
                     applyNetscapeCookies(this, strategy.targetUrl)
                 }
                 val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
+                cacheVideoInfo(rawUrl, url, info)
                 val resolved = pickBestStreams(url, info, formatSelector, outputFormat, isAudioTarget)
                 if (resolved != null) return@withContext Result.success(resolved)
             } catch (_: Exception) {
