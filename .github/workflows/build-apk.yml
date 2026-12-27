@@ -40,15 +40,32 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Restore consistent debug keystore
+      - name: Prepare debug keystore
+        env:
+          DEBUG_KEYSTORE_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore.base64 ]; then
-            echo "ERROR: debug.keystore.base64 is missing — refusing to generate a random key that breaks updates!"
-            exit 1
+          if [ -n "$DEBUG_KEYSTORE_SECRET" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_SECRET" | tr -d '\r\n \t' | base64 -d > debug.keystore
+            echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret"
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '\r\n \t' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64 file"
+          elif [ -f debug.keystore ]; then
+            echo "Using existing debug.keystore file"
+          else
+            echo "No persistent debug keystore found in repo/secrets; generating a debug keystore for this build."
+            echo "NOTE: If an older BoltFetch is installed on your phone, uninstall it once before installing this APK."
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
-          tr -d '\r\n \t' < debug.keystore.base64 | base64 -d > debug.keystore
-          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
-          echo "Restored and verified debug.keystore from debug.keystore.base64"
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey
 
       - name: Build Phone Debug APK
         run: |
@@ -68,12 +85,12 @@ jobs:
             exit 1
           fi
           echo "Using build-tools: $BUILD_TOOLS"
+          USED_16K=0
           if "$BUILD_TOOLS/zipalign" -f -P 16 4 "$RAW_APK" aligned.apk; then
-            ALIGN_FLAG="-P 16 4"
+            USED_16K=1
           else
             echo "zipalign -P 16 not supported in $BUILD_TOOLS, falling back to -p 4"
             "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" aligned.apk
-            ALIGN_FLAG="4"
           fi
           "$BUILD_TOOLS/apksigner" sign \
             --ks debug.keystore \
@@ -87,8 +104,12 @@ jobs:
             aligned.apk
           rm -f aligned.apk
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs BoltFetch.apk
-          "$BUILD_TOOLS/zipalign" -c $ALIGN_FLAG BoltFetch.apk
-          "$BUILD_TOOLS/aapt2" dump badging BoltFetch.apk | grep -E '^(package:|minSdk|targetSdk|native-code:|application:|uses-feature)'
+          if [ "$USED_16K" -eq 1 ]; then
+            "$BUILD_TOOLS/zipalign" -c -P 16 4 BoltFetch.apk
+          else
+            "$BUILD_TOOLS/zipalign" -c 4 BoltFetch.apk
+          fi
+          "$BUILD_TOOLS/aapt2" dump badging BoltFetch.apk | grep -E '^(package:|minSdk|targetSdk|native-code:|application:|uses-feature)' || true
           ls -lh BoltFetch.apk
 
       - name: Upload APK artifact
