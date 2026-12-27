@@ -68,7 +68,13 @@ jobs:
             exit 1
           fi
           echo "Using build-tools: $BUILD_TOOLS"
-          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$RAW_APK" aligned.apk
+          if "$BUILD_TOOLS/zipalign" -f -P 16 4 "$RAW_APK" aligned.apk; then
+            ALIGN_FLAG="-P 16 4"
+          else
+            echo "zipalign -P 16 not supported in $BUILD_TOOLS, falling back to -p 4"
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" aligned.apk
+            ALIGN_FLAG="4"
+          fi
           "$BUILD_TOOLS/apksigner" sign \
             --ks debug.keystore \
             --ks-pass pass:android \
@@ -81,8 +87,8 @@ jobs:
             aligned.apk
           rm -f aligned.apk
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs BoltFetch.apk
-          "$BUILD_TOOLS/zipalign" -c -P 16 4 BoltFetch.apk
-          "$BUILD_TOOLS/aapt2" dump badging BoltFetch.apk | grep -E '^(package:|minSdk|targetSdk|native-code:|application:)'
+          "$BUILD_TOOLS/zipalign" -c $ALIGN_FLAG BoltFetch.apk
+          "$BUILD_TOOLS/aapt2" dump badging BoltFetch.apk | grep -E '^(package:|minSdk|targetSdk|native-code:|application:|uses-feature)'
           ls -lh BoltFetch.apk
 
       - name: Upload APK artifact
