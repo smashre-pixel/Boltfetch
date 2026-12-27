@@ -16,12 +16,17 @@ android {
     applicationId = "com.aistudio.boltfetch.qxrmvk"
     minSdk = 24
     targetSdk = 37
-    versionCode = 2
-    versionName = "1.1"
+    versionCode = 3
+    versionName = "1.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    val phoneOnly = providers.gradleProperty("phoneOnly").orNull == "true"
     ndk {
-      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+      if (phoneOnly) {
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      } else {
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+      }
     }
   }
 
