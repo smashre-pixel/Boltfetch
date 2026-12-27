@@ -220,7 +220,11 @@ object Formatters {
         val paramKeys = listOf("mu", "media_url", "file", "src", "video_url", "stream", "url", "playlist")
         for (key in paramKeys) {
             val raw = runCatching { uri.getQueryParameter(key) }.getOrNull() ?: continue
-            val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
+            val decoded = if (raw.contains("%3A", ignoreCase = true) || raw.contains("%2F", ignoreCase = true)) {
+                runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
+            } else {
+                raw.trim()
+            }
             if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
                 if (!isAnalyticsOrTrackerUrl(decoded) && isMediaStreamUrl(decoded)) {
                     return decoded

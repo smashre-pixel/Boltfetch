@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.provider.Settings
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import com.example.data.NetworkLane
 import com.example.data.NetworkStatus
@@ -31,6 +33,7 @@ class DualNetworkManager(private val context: Context) {
 
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
+    private val networkLock = Any()
     @Volatile private var wifiNetwork: Network? = null
     @Volatile private var cellularNetwork: Network? = null
     @Volatile private var wifiClient: OkHttpClient? = null
@@ -45,7 +48,7 @@ class DualNetworkManager(private val context: Context) {
             }
         )
         .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -60,21 +63,31 @@ class DualNetworkManager(private val context: Context) {
 
     private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            wifiNetwork = network
-            wifiClient = buildBoundClient(network)
+            synchronized(networkLock) {
+                if (wifiNetwork != network || wifiClient == null) {
+                    wifiNetwork = network
+                    wifiClient = buildBoundClient(network)
+                }
+            }
             refreshStatus()
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            wifiNetwork = network
-            if (wifiClient == null) wifiClient = buildBoundClient(network)
+            synchronized(networkLock) {
+                if (wifiNetwork != network || wifiClient == null) {
+                    wifiNetwork = network
+                    wifiClient = buildBoundClient(network)
+                }
+            }
             refreshStatus(wifiCaps = caps)
         }
 
         override fun onLost(network: Network) {
-            if (wifiNetwork == network) {
-                wifiNetwork = null
-                wifiClient = null
+            synchronized(networkLock) {
+                if (wifiNetwork == network) {
+                    wifiNetwork = null
+                    wifiClient = null
+                }
             }
             refreshStatus()
         }
@@ -82,16 +95,24 @@ class DualNetworkManager(private val context: Context) {
 
     private val cellularCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            cellularNetwork = network
-            cellularClient = buildBoundClient(network)
-            cellularUnavailableReason = ""
+            synchronized(networkLock) {
+                if (cellularNetwork != network || cellularClient == null) {
+                    cellularNetwork = network
+                    cellularClient = buildBoundClient(network)
+                }
+                cellularUnavailableReason = ""
+            }
             refreshStatus()
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            cellularNetwork = network
-            if (cellularClient == null) cellularClient = buildBoundClient(network)
-            cellularUnavailableReason = ""
+            synchronized(networkLock) {
+                if (cellularNetwork != network || cellularClient == null) {
+                    cellularNetwork = network
+                    cellularClient = buildBoundClient(network)
+                }
+                cellularUnavailableReason = ""
+            }
             refreshStatus(cellCaps = caps)
         }
 
@@ -106,9 +127,11 @@ class DualNetworkManager(private val context: Context) {
         }
 
         override fun onLost(network: Network) {
-            if (cellularNetwork == network) {
-                cellularNetwork = null
-                cellularClient = null
+            synchronized(networkLock) {
+                if (cellularNetwork == network) {
+                    cellularNetwork = null
+                    cellularClient = null
+                }
             }
             refreshStatus()
         }
@@ -191,12 +214,28 @@ class DualNetworkManager(private val context: Context) {
         }
     }
 
+    fun isWifiEnabled(): Boolean {
+        return runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled ?: true
+        }.getOrDefault(true)
+    }
+
     fun isMobileDataEnabled(): Boolean {
-        // Official Android API (API 26+) handles dual-SIM / eSIM accurately
+        // Official Android API (API 26+) handles dual-SIM / eSIM accurately using default data subscription
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             val tm = runCatching { context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager }.getOrNull()
-            val byApi = runCatching { tm?.isDataEnabled }.getOrNull()
-            if (byApi != null) return byApi
+            if (tm != null) {
+                val dataSubId = runCatching { SubscriptionManager.getDefaultDataSubscriptionId() }
+                    .getOrDefault(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+                val dataTm = if (dataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                    runCatching { tm.createForSubscriptionId(dataSubId) }.getOrDefault(tm)
+                } else {
+                    tm
+                }
+                val byApi = runCatching { dataTm.isDataEnabled }.getOrNull()
+                if (byApi != null) return byApi
+            }
         }
         val cr = context.contentResolver
         val global = runCatching { Settings.Global.getInt(cr, "mobile_data", -1) }.getOrDefault(-1)
@@ -222,9 +261,14 @@ class DualNetworkManager(private val context: Context) {
     ): List<BoundClient> {
         if (dualEnabled && !wifiOnly) {
             rebindNetworks()
-            if ((wifiClient == null || cellularClient == null) && isMobileDataEnabled()) {
+            val shouldWaitForWifi = wifiClient == null && isWifiEnabled()
+            val shouldWaitForCell = cellularClient == null && isMobileDataEnabled()
+            if (shouldWaitForWifi || shouldWaitForCell) {
                 var elapsed = 0L
-                while ((wifiClient == null || cellularClient == null) && elapsed < waitForDualMs) {
+                while (elapsed < waitForDualMs) {
+                    val stillMissingWifi = wifiClient == null && isWifiEnabled()
+                    val stillMissingCell = cellularClient == null && isMobileDataEnabled()
+                    if (!stillMissingWifi && !stillMissingCell) break
                     delay(100L)
                     elapsed += 100L
                     scanExistingNetworks()
@@ -238,16 +282,19 @@ class DualNetworkManager(private val context: Context) {
     @Suppress("DEPRECATION")
     private fun scanExistingNetworks() {
         runCatching {
-            for (net in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && wifiNetwork == null) {
-                    wifiNetwork = net
-                    wifiClient = buildBoundClient(net)
-                }
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularNetwork == null) {
-                    cellularNetwork = net
-                    cellularClient = buildBoundClient(net)
+            val networks = cm.allNetworks
+            synchronized(networkLock) {
+                for (net in networks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && wifiNetwork == null) {
+                        wifiNetwork = net
+                        wifiClient = buildBoundClient(net)
+                    }
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularNetwork == null) {
+                        cellularNetwork = net
+                        cellularClient = buildBoundClient(net)
+                    }
                 }
             }
         }
@@ -342,7 +389,7 @@ class DualNetworkManager(private val context: Context) {
             .connectionPool(isolatedPool)
             .socketFactory(network.socketFactory)
             .dns(networkDns)
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)

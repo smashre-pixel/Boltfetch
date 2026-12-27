@@ -49,7 +49,9 @@ object MediaStoreSaver {
             val uri = resolver.insert(collection, values)
             if (uri != null) {
                 try {
-                    resolver.openOutputStream(uri)?.use { out ->
+                    val outStream = resolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Cannot open MediaStore output stream")
+                    outStream.use { out ->
                         FileInputStream(sourceFile).use { input ->
                             val buf = ByteArray(BUFFER_SIZE)
                             var read: Int

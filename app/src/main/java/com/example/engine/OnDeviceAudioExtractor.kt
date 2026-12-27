@@ -138,11 +138,14 @@ object OnDeviceAudioExtractor {
                 val bufferInfo = MediaCodec.BufferInfo()
                 var sawInputEos = false
                 var sawOutputEos = false
+                var consecutiveIdleLoops = 0
 
                 while (!sawOutputEos) {
+                    var progressed = false
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
+                            progressed = true
                             val inBuf = codec.getInputBuffer(inIdx)
                             if (inBuf != null) {
                                 val size = extractor.readSampleData(inBuf, 0)
@@ -160,6 +163,7 @@ object OnDeviceAudioExtractor {
                     val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            progressed = true
                             val outFmt = codec.outputFormat
                             if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                                 sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -169,6 +173,7 @@ object OnDeviceAudioExtractor {
                             }
                         }
                         outIdx >= 0 -> {
+                            progressed = true
                             val outBuf = codec.getOutputBuffer(outIdx)
                             if (outBuf != null && bufferInfo.size > 0) {
                                 outBuf.position(bufferInfo.offset)
@@ -185,6 +190,15 @@ object OnDeviceAudioExtractor {
                             if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                                 sawOutputEos = true
                             }
+                        }
+                    }
+
+                    if (progressed) {
+                        consecutiveIdleLoops = 0
+                    } else {
+                        consecutiveIdleLoops++
+                        if (consecutiveIdleLoops > 300) {
+                            break
                         }
                     }
                 }

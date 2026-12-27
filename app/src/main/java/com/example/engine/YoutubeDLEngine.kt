@@ -63,6 +63,7 @@ class YoutubeDLEngine(private val context: Context) {
     @Volatile private var attemptedNightlyUpdate = false
     private val workRoot = File(context.filesDir, "ytdlp_work").apply { if (!exists()) mkdirs() }
     private val cookieFile = File(context.cacheDir, "bf_cookies.txt")
+    private val cookieLock = Any()
     private data class CachedVideoInfo(val info: VideoInfo, val cachedAtMs: Long)
     private val infoCache = ConcurrentHashMap<String, CachedVideoInfo>()
     private val infoCacheTtlMs = 5 * 60 * 1000L
@@ -146,8 +147,8 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--socket-timeout", "10")
-                    addOption("--retries", "2")
+                    addOption("--socket-timeout", "8")
+                    addOption("--retries", "1")
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
                     if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
                     if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
@@ -175,8 +176,16 @@ class YoutubeDLEngine(private val context: Context) {
             extractInstagramDirectFallback(url)?.let { return@withContext Result.success(it) }
         }
 
-        // Auto-update yt-dlp once on inspect failure (e.g., outdated bundled YouTube/IG/FB extractor)
-        if (!attemptedAutoUpdate) {
+        // Auto-update yt-dlp once only for real extractor/signature/JS failures (never waste 15-30s on 404/private/invalid links)
+        val errText = lastError?.message.orEmpty()
+        val isNonExtractorFailure = errText.contains("Unsupported URL", ignoreCase = true) ||
+            errText.contains("Private video", ignoreCase = true) ||
+            errText.contains("Video unavailable", ignoreCase = true) ||
+            errText.contains("HTTP Error 404", ignoreCase = true) ||
+            errText.contains("HTTP Error 410", ignoreCase = true) ||
+            errText.contains("Sign in to confirm", ignoreCase = true) ||
+            errText.contains("Unable to resolve host", ignoreCase = true)
+        if (!attemptedAutoUpdate && !isNonExtractorFailure) {
             attemptedAutoUpdate = true
             runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE) }
             try {
@@ -185,6 +194,8 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
+                    addOption("--socket-timeout", "8")
+                    addOption("--retries", "1")
                     addOption("--user-agent", DESKTOP_UA)
                     applyNetscapeCookies(this, url)
                 }
@@ -234,8 +245,8 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--socket-timeout", "10")
-                    addOption("--retries", "2")
+                    addOption("--socket-timeout", "8")
+                    addOption("--retries", "1")
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
                     if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
                     if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
@@ -523,12 +534,13 @@ class YoutubeDLEngine(private val context: Context) {
 
         val maxHeight = Regex("""height<=(\d+)""").find(formatSelector)?.groupValues?.get(1)?.toIntOrNull()
 
+        val cachedCookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+
         fun buildHeaders(f: VideoFormat): Map<String, String> {
             val map = linkedMapOf<String, String>()
             map["User-Agent"] = DESKTOP_UA
             map["Referer"] = pageUrl
-            val cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
-            if (!cookie.isNullOrBlank()) map["Cookie"] = cookie
+            if (!cachedCookie.isNullOrBlank()) map["Cookie"] = cachedCookie
             f.httpHeaders?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) map[k] = v }
             return map
         }
@@ -894,49 +906,51 @@ class YoutubeDLEngine(private val context: Context) {
      * logged-in Instagram, Facebook, YouTube, and TikTok cookies across redirects.
      */
     private fun applyNetscapeCookies(request: YoutubeDLRequest, url: String) {
-        val written = runCatching {
-            val cm = CookieManager.getInstance()
-            cm.flush()
-            val host = Uri.parse(url).host.orEmpty().removePrefix("www.").removePrefix("m.")
-            val targets = linkedSetOf(url)
-            if (host.isNotBlank()) {
-                targets.add("https://$host")
-                targets.add("https://www.$host")
-                if (host.contains("facebook") || host.contains("fb.")) {
-                    targets.add("https://www.facebook.com")
-                    targets.add("https://m.facebook.com")
+        synchronized(cookieLock) {
+            val written = runCatching {
+                val cm = CookieManager.getInstance()
+                cm.flush()
+                val host = Uri.parse(url).host.orEmpty().removePrefix("www.").removePrefix("m.")
+                val targets = linkedSetOf(url)
+                if (host.isNotBlank()) {
+                    targets.add("https://$host")
+                    targets.add("https://www.$host")
+                    if (host.contains("facebook") || host.contains("fb.")) {
+                        targets.add("https://www.facebook.com")
+                        targets.add("https://m.facebook.com")
+                    }
+                    if (host.contains("instagram") || host.contains("instagr.")) {
+                        targets.add("https://www.instagram.com")
+                    }
+                    if (host.contains("youtube") || host.contains("youtu.be")) {
+                        targets.add("https://www.youtube.com")
+                    }
                 }
-                if (host.contains("instagram") || host.contains("instagr.")) {
-                    targets.add("https://www.instagram.com")
-                }
-                if (host.contains("youtube") || host.contains("youtu.be")) {
-                    targets.add("https://www.youtube.com")
-                }
-            }
-            val lines = linkedSetOf<String>()
-            for (t in targets) {
-                val cookieStr = cm.getCookie(t) ?: continue
-                val domain = Uri.parse(t).host.orEmpty().removePrefix("www.").removePrefix("m.")
-                if (domain.isBlank()) continue
-                val netscapeDomain = ".$domain"
-                cookieStr.split(';').forEach { pair ->
-                    val idx = pair.indexOf('=')
-                    if (idx > 0) {
-                        val name = pair.substring(0, idx).trim()
-                        val value = pair.substring(idx + 1).trim()
-                        if (name.isNotEmpty()) {
-                            lines.add("$netscapeDomain\tTRUE\t/\tTRUE\t2147483647\t$name\t$value")
+                val lines = linkedSetOf<String>()
+                for (t in targets) {
+                    val cookieStr = cm.getCookie(t) ?: continue
+                    val domain = Uri.parse(t).host.orEmpty().removePrefix("www.").removePrefix("m.")
+                    if (domain.isBlank()) continue
+                    val netscapeDomain = ".$domain"
+                    cookieStr.split(';').forEach { pair ->
+                        val idx = pair.indexOf('=')
+                        if (idx > 0) {
+                            val name = pair.substring(0, idx).trim()
+                            val value = pair.substring(idx + 1).trim()
+                            if (name.isNotEmpty()) {
+                                lines.add("$netscapeDomain\tTRUE\t/\tTRUE\t2147483647\t$name\t$value")
+                            }
                         }
                     }
                 }
-            }
-            if (lines.isEmpty()) return@runCatching false
-            cookieFile.writeText("# Netscape HTTP Cookie File\n" + lines.joinToString("\n") + "\n")
-            true
-        }.getOrDefault(false)
+                if (lines.isEmpty()) return@runCatching false
+                cookieFile.writeText("# Netscape HTTP Cookie File\n" + lines.joinToString("\n") + "\n")
+                true
+            }.getOrDefault(false)
 
-        if (written && cookieFile.exists() && cookieFile.length() > 30L) {
-            request.addOption("--cookies", cookieFile.absolutePath)
+            if (written && cookieFile.exists() && cookieFile.length() > 30L) {
+                request.addOption("--cookies", cookieFile.absolutePath)
+            }
         }
     }
 

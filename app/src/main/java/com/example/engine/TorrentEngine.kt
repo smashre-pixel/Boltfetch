@@ -211,6 +211,7 @@ class TorrentEngine(private val context: Context) {
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
+                    if (!processes.containsKey(taskId)) break
                     val trimmed = line?.trim().orEmpty()
                     if (trimmed.isNotEmpty()) {
                         if (lastLines.size >= 24) lastLines.removeFirst()

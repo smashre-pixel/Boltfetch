@@ -94,10 +94,17 @@ class DownloadForegroundService : Service() {
             indeterminate = true,
         )
         acquireLocks()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, initial)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, initial)
+            }
+        }.isSuccess
+        if (!started) {
+            releaseLocks()
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (monitorJob?.isActive != true) {

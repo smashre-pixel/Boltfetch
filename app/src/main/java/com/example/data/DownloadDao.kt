@@ -80,6 +80,17 @@ interface DownloadDao {
         speed: Long,
     )
 
+    @Query(
+        """
+        UPDATE chunks
+        SET downloadedBytes = CASE WHEN endByte >= startByte THEN (endByte - startByte + 1) ELSE 1 END,
+            status = 'COMPLETED',
+            speedBytesPerSec = 0
+        WHERE downloadId = :downloadId
+        """
+    )
+    suspend fun markAllChunksCompleted(downloadId: Long)
+
     @Query("DELETE FROM chunks WHERE downloadId = :downloadId")
     suspend fun deleteChunksForDownload(downloadId: Long)
 

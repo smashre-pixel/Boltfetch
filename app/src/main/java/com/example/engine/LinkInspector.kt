@@ -127,9 +127,17 @@ class LinkInspector(
                 )
             )
         } catch (e: Exception) {
-            // Last-chance attempt with yt-dlp for non-standard video pages (e.g. redirects, 403/429 probes)
-            val ytFallback = youtubeDLEngine.inspect(url)
-            if (ytFallback.isSuccess) ytFallback else Result.failure(e)
+            val msg = e.message.orEmpty()
+            val isHardDeadLink = e is java.net.UnknownHostException ||
+                msg.contains("HTTP 404", ignoreCase = true) ||
+                msg.contains("HTTP 410", ignoreCase = true)
+            if (isHardDeadLink) {
+                Result.failure(e)
+            } else {
+                // Last-chance attempt with yt-dlp for non-standard video pages (e.g. redirects, 403/429 probes)
+                val ytFallback = youtubeDLEngine.inspect(url)
+                if (ytFallback.isSuccess) ytFallback else Result.failure(e)
+            }
         }
     }
 
@@ -198,10 +206,15 @@ class LinkInspector(
         if (!referer.isNullOrBlank()) reqBuilder.header("Referer", referer)
 
         val (statusCode, contentType, bodyText) = client.newCall(reqBuilder.build()).execute().use { resp ->
+            val text = resp.body?.source()?.let { source ->
+                source.request(2_000_000L)
+                val take = minOf(source.buffer.size, 2_000_000L)
+                source.buffer.snapshot(take.toInt()).utf8()
+            }.orEmpty()
             Triple(
                 resp.code,
                 resp.header("Content-Type").orEmpty(),
-                resp.body?.string().orEmpty(),
+                text,
             )
         }
         if (statusCode >= 400) {
