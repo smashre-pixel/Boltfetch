@@ -66,8 +66,16 @@ class LinkInspector(
                     )
                 )
             }
-            val lower = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
-            if (lower.endsWith(".m3u8") || url.contains(".m3u8", ignoreCase = true)) {
+            if (Formatters.isAnalyticsOrTrackerUrl(url)) {
+                val embedded = Formatters.extractEmbeddedMediaUrl(url)
+                if (embedded != null) {
+                    return@withContext inspect(embedded)
+                }
+                return@withContext Result.failure(
+                    IllegalArgumentException("That link is a player tracking ping (not a video file). Open the webpage in Sniffer and play the video to capture the real stream.")
+                )
+            }
+            if (Formatters.isHlsUrl(url)) {
                 return@withContext Result.success(inspectHlsPlaylist(url, referer = null))
             }
 
@@ -91,7 +99,7 @@ class LinkInspector(
             }
 
             if (probe.mimeType.contains("mpegurl", ignoreCase = true) ||
-                probe.finalUrl.contains(".m3u8", ignoreCase = true)
+                Formatters.isHlsUrl(probe.finalUrl)
             ) {
                 return@withContext Result.success(inspectHlsPlaylist(probe.finalUrl, referer = url))
             }
@@ -189,8 +197,21 @@ class LinkInspector(
             .header("Accept", "*/*")
         if (!referer.isNullOrBlank()) reqBuilder.header("Referer", referer)
 
-        val bodyText = client.newCall(reqBuilder.build()).execute().use { resp ->
-            resp.body?.string().orEmpty()
+        val (statusCode, contentType, bodyText) = client.newCall(reqBuilder.build()).execute().use { resp ->
+            Triple(
+                resp.code,
+                resp.header("Content-Type").orEmpty(),
+                resp.body?.string().orEmpty(),
+            )
+        }
+        if (statusCode >= 400) {
+            throw IllegalStateException("HLS playlist returned HTTP $statusCode. Open the page in Sniffer to capture a fresh link.")
+        }
+        if (!bodyText.contains("#EXTM3U", ignoreCase = true)) {
+            if (contentType.contains("video/", true) || contentType.contains("audio/", true)) {
+                throw IllegalStateException("Link is a direct media stream ($contentType), not an HLS playlist.")
+            }
+            throw IllegalStateException("Link is not a valid HLS (.m3u8) playlist. Open the webpage in Sniffer and play the video once.")
         }
 
         val hostLabel = Formatters.extractHostLabel(url)
@@ -295,7 +316,15 @@ class LinkInspector(
         val segments = mutableListOf<String>()
         val lines = playlist.lines().map { it.trim() }
         for (line in lines) {
-            if (line.isBlank() || line.startsWith("#")) continue
+            if (line.isBlank()) continue
+            if (line.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
+                val initUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
+                if (!initUri.isNullOrBlank()) {
+                    segments.add(resolveUrl(baseUrl, initUri))
+                }
+                continue
+            }
+            if (line.startsWith("#")) continue
             segments.add(resolveUrl(baseUrl, line))
         }
         return segments

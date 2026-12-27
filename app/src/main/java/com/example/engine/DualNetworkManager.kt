@@ -5,8 +5,11 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.provider.Settings
+import android.telephony.TelephonyManager
 import com.example.data.NetworkLane
 import com.example.data.NetworkStatus
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +27,7 @@ data class BoundClient(
     val label: String,
 )
 
-class DualNetworkManager(context: Context) {
+class DualNetworkManager(private val context: Context) {
 
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
@@ -32,6 +35,7 @@ class DualNetworkManager(context: Context) {
     @Volatile private var cellularNetwork: Network? = null
     @Volatile private var wifiClient: OkHttpClient? = null
     @Volatile private var cellularClient: OkHttpClient? = null
+    @Volatile private var cellularUnavailableReason: String = ""
 
     private val defaultClient: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(
@@ -79,13 +83,24 @@ class DualNetworkManager(context: Context) {
         override fun onAvailable(network: Network) {
             cellularNetwork = network
             cellularClient = buildBoundClient(network)
+            cellularUnavailableReason = ""
             refreshStatus()
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             cellularNetwork = network
             if (cellularClient == null) cellularClient = buildBoundClient(network)
+            cellularUnavailableReason = ""
             refreshStatus(cellCaps = caps)
+        }
+
+        override fun onUnavailable() {
+            cellularUnavailableReason = if (!isMobileDataEnabled()) {
+                "Enable Mobile Data in Android settings"
+            } else {
+                "Cellular unavailable (check signal/SIM)"
+            }
+            refreshStatus()
         }
 
         override fun onLost(network: Network) {
@@ -138,6 +153,7 @@ class DualNetworkManager(context: Context) {
     }
 
     private fun requestCellularNetwork() {
+        cellularUnavailableReason = ""
         runCatching {
             // Explicitly request an active cellular interface so Android brings up mobile data alongside Wi-Fi
             val cellReq = NetworkRequest.Builder()
@@ -146,7 +162,56 @@ class DualNetworkManager(context: Context) {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 .build()
             cm.requestNetwork(cellReq, cellularCallback)
+        }.onFailure {
+            runCatching {
+                val fallbackReq = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.requestNetwork(fallbackReq, cellularCallback)
+            }.onFailure { err ->
+                cellularUnavailableReason = err.message ?: "Dual radio request denied by OS"
+            }
         }
+    }
+
+    fun isMobileDataEnabled(): Boolean {
+        val cr = context.contentResolver
+        val global = runCatching { Settings.Global.getInt(cr, "mobile_data", -1) }.getOrDefault(-1)
+        if (global == 1) return true
+        if (global == 0) {
+            // Dual-SIM devices sometimes store per-SIM toggle in mobile_data1 / mobile_data2
+            val sim1 = runCatching { Settings.Global.getInt(cr, "mobile_data1", 0) }.getOrDefault(0)
+            val sim2 = runCatching { Settings.Global.getInt(cr, "mobile_data2", 0) }.getOrDefault(0)
+            return sim1 == 1 || sim2 == 1
+        }
+        val tm = runCatching { context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager }.getOrNull()
+        return runCatching { tm?.isDataEnabled == true }.getOrDefault(true)
+    }
+
+    /**
+     * Re-requests cellular radio when dual boost is ON and waits briefly so Android can wake
+     * Mobile Data BEFORE chunk workers start, allowing both radios to download from byte 0.
+     */
+    suspend fun prepareActiveClients(
+        dualEnabled: Boolean,
+        wifiOnly: Boolean,
+        waitForDualMs: Long = 2200L,
+    ): List<BoundClient> {
+        if (dualEnabled && !wifiOnly) {
+            rebindNetworks()
+            val canExpectDual = isMobileDataEnabled()
+            if (canExpectDual) {
+                var elapsed = 0L
+                while ((wifiClient == null || cellularClient == null) && elapsed < waitForDualMs) {
+                    delay(150L)
+                    elapsed += 150L
+                    scanExistingNetworks()
+                }
+            }
+            refreshStatus()
+        }
+        return getActiveClients(dualEnabled, wifiOnly)
     }
 
     @Suppress("DEPRECATION")
@@ -291,7 +356,16 @@ class DualNetworkManager(context: Context) {
         }
         val wifiDownKbps = wifiCaps?.linkDownstreamBandwidthKbps ?: 0
         val wifiLabel = if (wifiDownKbps > 0) "Wi-Fi ${wifiDownKbps / 1000}M" else "Wi-Fi"
+        val cellToggleOn = isMobileDataEnabled()
         val dualReady = wifiNetwork != null && cellularNetwork != null
+        val dualHint = when {
+            dualReady -> "Wi-Fi + Mobile Data bonded"
+            hasWifi && !hasCell && !cellToggleOn -> "Turn on Mobile Data to boost speed"
+            hasWifi && !hasCell && cellularUnavailableReason.isNotBlank() -> cellularUnavailableReason
+            hasWifi && !hasCell -> "Keep Mobile Data ON to bond both"
+            !hasWifi && hasCell -> "Connect Wi-Fi to bond both"
+            else -> ""
+        }
 
         _networkStatus.update {
             it.copy(
@@ -301,7 +375,9 @@ class DualNetworkManager(context: Context) {
                 cellularConnected = hasCell,
                 cellularLabel = cellLabel,
                 cellularMetered = cellCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.not() ?: true,
+                cellularToggleEnabled = cellToggleOn,
                 dualReady = dualReady,
+                dualHint = dualHint,
                 activeDefaultLane = detectActiveDefaultLane(),
             )
         }

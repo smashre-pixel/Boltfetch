@@ -182,15 +182,63 @@ object Formatters {
         )
     }
 
+    fun isAnalyticsOrTrackerUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        val path = lower.substringBefore('?').substringBefore('#')
+        val host = runCatching { Uri.parse(url).host.orEmpty().lowercase(Locale.US) }.getOrDefault("")
+        val blockedHosts = listOf(
+            "jwpltx.com", "google-analytics.com", "googletagmanager.com",
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "scorecardresearch.com", "quantserve.com", "mixpanel.com",
+            "segment.io", "segment.com", "amplitude.com", "sentry.io",
+            "newrelic.com", "hotjar.com", "datadoghq.com",
+        )
+        if (blockedHosts.any { host == it || host.endsWith(".$it") }) return true
+        if (host.startsWith("analytics.") || host.startsWith("telemetry.") || host.startsWith("metrics.")) return true
+        val blockedPathTokens = listOf(
+            "/ping", "/ping.gif", "/beacon", "/pixel", "/collect",
+            "/analytics", "/telemetry", "/metrics", "/events", "/tr/", "/log?",
+        )
+        if (blockedPathTokens.any { path.endsWith(it) || path.contains("$it/") || path.contains("$it.") }) return true
+        val staticExts = listOf(".gif", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".css", ".js", ".woff", ".woff2", ".ttf", ".json")
+        if (staticExts.any { path.endsWith(it) }) return true
+        return false
+    }
+
+    fun isHlsUrl(url: String): Boolean {
+        if (isAnalyticsOrTrackerUrl(url)) return false
+        val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return path.endsWith(".m3u8") || path.contains("/hls/") && path.contains(".m3u8")
+    }
+
+    /**
+     * Unwraps real media stream URLs embedded inside analytics/player query parameters
+     * (e.g. JWPlayer `prd.jwpltx.com/...ping?mu=https%3A%2F%2F...master.m3u8`).
+     */
+    fun extractEmbeddedMediaUrl(url: String): String? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        val paramKeys = listOf("mu", "media_url", "file", "src", "video_url", "stream", "url", "playlist")
+        for (key in paramKeys) {
+            val raw = runCatching { uri.getQueryParameter(key) }.getOrNull() ?: continue
+            val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
+            if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
+                if (!isAnalyticsOrTrackerUrl(decoded) && isMediaStreamUrl(decoded)) {
+                    return decoded
+                }
+            }
+        }
+        return null
+    }
+
     fun isMediaStreamUrl(url: String): Boolean {
+        if (isAnalyticsOrTrackerUrl(url)) return false
         val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
         val exts = listOf(".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
         return exts.any { clean.endsWith(it) } ||
             url.contains("mime=video", ignoreCase = true) ||
             url.contains("mime=audio", ignoreCase = true) ||
-            url.contains("videoplayback", ignoreCase = true) ||
-            (url.contains("fbcdn.net", ignoreCase = true) && (url.contains(".mp4", true) || url.contains("bytestart", true))) ||
-            (url.contains("cdninstagram.com", ignoreCase = true) && url.contains(".mp4", true)) ||
-            url.contains(".m3u8", ignoreCase = true)
+            (url.contains("videoplayback", ignoreCase = true) && !clean.endsWith(".gif")) ||
+            (url.contains("fbcdn.net", ignoreCase = true) && (clean.endsWith(".mp4") || url.contains("bytestart", true))) ||
+            (url.contains("cdninstagram.com", ignoreCase = true) && clean.endsWith(".mp4"))
     }
 }

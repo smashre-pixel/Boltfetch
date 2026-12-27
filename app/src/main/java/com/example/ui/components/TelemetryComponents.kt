@@ -276,16 +276,29 @@ fun DualNetworkHeaderBar(
                             text = when {
                                 wifiOnly -> "Wi-Fi Only Mode"
                                 dualEnabled && networkStatus.dualReady -> "Dual Boost Active"
-                                dualEnabled -> "Dual Boost Ready"
+                                dualEnabled && networkStatus.wifiConnected && !networkStatus.cellularConnected ->
+                                    if (!networkStatus.cellularToggleEnabled) "Turn on Mobile Data" else "Connecting Mobile Data…"
+                                dualEnabled && !networkStatus.wifiConnected && networkStatus.cellularConnected -> "Waiting for Wi-Fi"
+                                dualEnabled -> "Dual Boost Waiting"
                                 else -> "Single Network"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = Formatters.formatSpeed(networkStatus.combinedSpeedBps),
+                            text = when {
+                                networkStatus.combinedSpeedBps > 0L -> Formatters.formatSpeed(networkStatus.combinedSpeedBps)
+                                dualEnabled && networkStatus.dualHint.isNotBlank() && !networkStatus.dualReady -> networkStatus.dualHint
+                                else -> Formatters.formatSpeed(0L)
+                            },
                             style = MonoMetricSmall,
-                            color = if (networkStatus.combinedSpeedBps > 0L) bolt.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = when {
+                                networkStatus.combinedSpeedBps > 0L -> bolt.success
+                                dualEnabled && !networkStatus.dualReady && !networkStatus.cellularToggleEnabled -> bolt.cellular
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -318,6 +331,7 @@ fun DualNetworkHeaderBar(
                     icon = Icons.Rounded.Wifi,
                     label = networkStatus.wifiName,
                     speedText = Formatters.formatSpeed(networkStatus.wifiSpeedBps),
+                    inactiveText = "Offline",
                     connected = networkStatus.wifiConnected,
                     accentColor = bolt.wifi,
                     containerColor = bolt.wifiContainer,
@@ -327,6 +341,12 @@ fun DualNetworkHeaderBar(
                     icon = Icons.Rounded.CellTower,
                     label = networkStatus.cellularLabel,
                     speedText = Formatters.formatSpeed(networkStatus.cellularSpeedBps),
+                    inactiveText = when {
+                        wifiOnly -> "Paused"
+                        !networkStatus.cellularToggleEnabled -> "Data Off"
+                        dualEnabled -> "Waking…"
+                        else -> "Inactive"
+                    },
                     connected = networkStatus.cellularConnected && !wifiOnly,
                     accentColor = bolt.cellular,
                     containerColor = bolt.cellularContainer,
@@ -342,6 +362,7 @@ private fun NetworkLanePill(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     speedText: String,
+    inactiveText: String = "Inactive",
     connected: Boolean,
     accentColor: Color,
     containerColor: Color,
@@ -383,7 +404,7 @@ private fun NetworkLanePill(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (connected) speedText else "Inactive",
+                    text = if (connected) speedText else inactiveText,
                     style = MonoMetricSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = if (connected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

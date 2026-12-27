@@ -301,9 +301,10 @@ class ChunkedDownloadEngine(
     private suspend fun runDownload(id: Long) {
         var entity = dao.getDownload(id) ?: return
         val settings = settingsRepository.settings.first()
-        val clients = networkManager.getActiveClients(
+        val clients = networkManager.prepareActiveClients(
             dualEnabled = entity.dualNetworkEnabled && settings.dualNetworkEnabled,
             wifiOnly = settings.wifiOnlyMode,
+            waitForDualMs = 2200L,
         )
         if (clients.isEmpty()) {
             val msg = if (settings.wifiOnlyMode) "Waiting for Wi-Fi connection (Wi-Fi Only mode enabled)."
@@ -1064,8 +1065,66 @@ class ChunkedDownloadEngine(
                         }
                     }
                 }
-            }
+            }.toList()
+
+            val extraWorkerJobs = java.util.concurrent.CopyOnWriteArrayList<kotlinx.coroutines.Job>()
+            val parentScope = this
+            // Dynamic mid-download Dual Booster: if download started on a single radio and the second
+            // radio (e.g. Mobile Data) wakes up mid-download, immediately spin up parallel workers on it!
+            val boosterWatcher = if (entity.dualNetworkEnabled && clients.size == 1) {
+                launch(Dispatchers.IO) {
+                    val primaryLane = clients.first().lane
+                    while (isActive) {
+                        delay(800L)
+                        val live = networkManager.getActiveClients(dualEnabled = true, wifiOnly = false)
+                        val secondary = live.firstOrNull { it.lane != primaryLane }
+                        if (secondary != null) {
+                            val hasRemainingWork = synchronized(poolLock) {
+                                pendingQueue.isNotEmpty() || activeTasks.any { !it.done }
+                            }
+                            if (hasRemainingWork) {
+                                val extraCount = (entity.chunkCount / 2).coerceIn(2, 16)
+                                repeat(extraCount) {
+                                    extraWorkerJobs.add(
+                                        parentScope.launch(Dispatchers.IO) {
+                                            while (isActive) {
+                                                val task = takeNextOrSteal(secondary.lane) ?: break
+                                                try {
+                                                    downloadDynamicRangeTask(
+                                                        entity = entity,
+                                                        task = task,
+                                                        bound = secondary,
+                                                        tempFile = tempFile,
+                                                        tracker = tracker,
+                                                        totalDownloaded = totalDownloaded,
+                                                        extraHeaders = extraHeaders,
+                                                    )
+                                                    finishTask(task)
+                                                } catch (e: Exception) {
+                                                    val msg = e.message.orEmpty()
+                                                    val isAuthReject = msg.contains("403") || msg.contains("401")
+                                                    if (allowSecondary403Fallback && isAuthReject) {
+                                                        requeueTask(task)
+                                                        break
+                                                    } else {
+                                                        finishTask(task)
+                                                        throw e
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            } else null
+
             workers.forEach { it.join() }
+            boosterWatcher?.cancel()
+            extraWorkerJobs.forEach { it.join() }
             reporterJob.cancel()
         }
     }
@@ -1356,17 +1415,32 @@ class ChunkedDownloadEngine(
             entity.completedSegments, entity.totalSegments, null,
         )
 
-        // Fetch media playlist
-        val playlistText = clients.first().client.newCall(
+        // Auto-unwrap tracker/analytics URLs that contain a real embedded stream URL (e.g. JWPlayer ?mu=...)
+        val effectiveUrl = if (Formatters.isAnalyticsOrTrackerUrl(entity.url)) {
+            Formatters.extractEmbeddedMediaUrl(entity.url)
+                ?: throw IllegalStateException("This link is a player tracking ping (not a video stream). Open the page in Sniffer and play the video once.")
+        } else {
+            entity.url
+        }
+
+        // Fetch media playlist with HTTP error & #EXTM3U validation
+        val (statusCode, playlistText) = clients.first().client.newCall(
             Request.Builder()
-                .url(entity.url)
+                .url(effectiveUrl)
                 .header("User-Agent", LinkInspector.MOBILE_UA)
                 .apply { if (!entity.refererUrl.isNullOrBlank()) header("Referer", entity.refererUrl) }
                 .build()
-        ).execute().use { it.body?.string().orEmpty() }
+        ).execute().use { resp -> resp.code to resp.body?.string().orEmpty() }
 
-        val nestedVariants = linkInspector.parseHlsMasterVariants(playlistText, entity.url)
-        val mediaPlaylistUrl = if (nestedVariants.isNotEmpty()) nestedVariants.first().url else entity.url
+        if (statusCode >= 400) {
+            throw IllegalStateException("HLS playlist returned HTTP $statusCode. Re-open the page in Sniffer to refresh the link.")
+        }
+        if (!playlistText.contains("#EXTM3U", ignoreCase = true)) {
+            throw IllegalStateException("Not a valid HLS playlist (.m3u8). Open the video page in Sniffer and tap play to capture the real stream.")
+        }
+
+        val nestedVariants = linkInspector.parseHlsMasterVariants(playlistText, effectiveUrl)
+        val mediaPlaylistUrl = if (nestedVariants.isNotEmpty()) nestedVariants.first().url else effectiveUrl
         val finalPlaylistText = if (nestedVariants.isNotEmpty()) {
             clients.first().client.newCall(
                 Request.Builder()
@@ -1376,6 +1450,14 @@ class ChunkedDownloadEngine(
                     .build()
             ).execute().use { it.body?.string().orEmpty() }
         } else playlistText
+
+        // Encrypted HLS (#EXT-X-KEY) requires yt-dlp/FFmpeg decryption so output is playable
+        if (finalPlaylistText.contains("#EXT-X-KEY:METHOD=AES-128", ignoreCase = true) ||
+            finalPlaylistText.contains("#EXT-X-KEY:METHOD=SAMPLE-AES", ignoreCase = true)
+        ) {
+            runYtdlpDownload(entity.copy(url = mediaPlaylistUrl), clients, tracker)
+            return
+        }
 
         val segments = linkInspector.parseHlsSegments(finalPlaylistText, mediaPlaylistUrl)
         if (segments.isEmpty()) {

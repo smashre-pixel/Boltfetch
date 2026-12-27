@@ -220,13 +220,19 @@ fun BrowserSnifferScreen(
                                 request: WebResourceRequest?,
                             ): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString().orEmpty()
-                                if (reqUrl.startsWith("http") && Formatters.isMediaStreamUrl(reqUrl)) {
-                                    val isHls = reqUrl.contains(".m3u8", ignoreCase = true)
-                                    val mime = Formatters.guessMimeType(reqUrl)
+                                val candidateUrl = when {
+                                    !reqUrl.startsWith("http") -> null
+                                    Formatters.isMediaStreamUrl(reqUrl) -> reqUrl
+                                    Formatters.isAnalyticsOrTrackerUrl(reqUrl) -> Formatters.extractEmbeddedMediaUrl(reqUrl)
+                                    else -> null
+                                }
+                                if (candidateUrl != null) {
+                                    val isHls = Formatters.isHlsUrl(candidateUrl)
+                                    val mime = Formatters.guessMimeType(candidateUrl)
                                     onMediaDetected(
                                         SniffedMedia(
-                                            url = reqUrl,
-                                            title = currentPageTitle.ifBlank { Formatters.extractHostLabel(reqUrl) },
+                                            url = candidateUrl,
+                                            title = currentPageTitle.ifBlank { Formatters.extractHostLabel(candidateUrl) },
                                             mimeType = mime,
                                             sourceKind = if (isHls) SourceKind.HLS_STREAM else SourceKind.DIRECT,
                                             pageUrl = addressInput,
