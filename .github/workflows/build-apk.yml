@@ -40,9 +40,12 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Ensure debug keystore exists
+      - name: Restore consistent debug keystore
         run: |
-          if [ ! -f debug.keystore ]; then
+          if [ -f debug.keystore.base64 ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -63,8 +66,14 @@ jobs:
             gradle :app:assembleDebug --no-daemon --stacktrace
           fi
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk BoltFetch.apk
+      - name: Verify and Rename APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk BoltFetch.apk
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
+            "$BUILD_TOOLS/apksigner" verify --verbose BoltFetch.apk
+          fi
+          ls -lh BoltFetch.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

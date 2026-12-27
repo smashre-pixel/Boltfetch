@@ -121,19 +121,25 @@ class DualNetworkManager(private val context: Context) {
         refreshStatus()
     }
 
+    @Volatile private var lastRebindMs = 0L
+
     fun rebindNetworks() {
         if (!registered) {
             startMonitoring()
             return
         }
         scanExistingNetworks()
-        if (cellularNetwork == null) {
-            runCatching { cm.unregisterNetworkCallback(cellularCallback) }
-            requestCellularNetwork()
-        }
-        if (wifiNetwork == null) {
-            runCatching { cm.unregisterNetworkCallback(wifiCallback) }
-            requestWifiNetwork()
+        val now = System.currentTimeMillis()
+        if (now - lastRebindMs >= 3000L) {
+            lastRebindMs = now
+            if (cellularNetwork == null) {
+                runCatching { cm.unregisterNetworkCallback(cellularCallback) }
+                requestCellularNetwork()
+            }
+            if (wifiNetwork == null) {
+                runCatching { cm.unregisterNetworkCallback(wifiCallback) }
+                requestWifiNetwork()
+            }
         }
         refreshStatus()
     }
