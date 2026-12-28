@@ -351,8 +351,8 @@ private fun InspectedConfigurationSection(
         )
     }
     var customName by remember(info) { mutableStateOf(info.fileName) }
-    var chunkSlider by remember(settings) { mutableFloatStateOf(settings.defaultChunkCount.toFloat()) }
-    var dualBoost by remember(settings) { mutableStateOf(settings.dualNetworkEnabled) }
+    var chunkSlider by remember(info.originalUrl) { mutableFloatStateOf(settings.defaultChunkCount.toFloat()) }
+    var dualBoost by remember(info.originalUrl) { mutableStateOf(settings.dualNetworkEnabled) }
 
     LaunchedEffect(mode) {
         selectedVariant = when (mode) {
@@ -554,7 +554,8 @@ private fun InspectedConfigurationSection(
                         val isExtracted = info.sourceKind != SourceKind.YTDLP &&
                             fmt in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
                             info.mediaKind == MediaKind.VIDEO
-                        val isFfmpeg = info.sourceKind == SourceKind.YTDLP && mode == ModeTab.AUDIO
+                        val isFfmpeg = (info.sourceKind == SourceKind.YTDLP && mode == ModeTab.AUDIO) ||
+                            (fmt in setOf(OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG) && mode == ModeTab.AUDIO)
                         FilterChip(
                             selected = selectedFormat == fmt,
                             onClick = { selectedFormat = fmt },

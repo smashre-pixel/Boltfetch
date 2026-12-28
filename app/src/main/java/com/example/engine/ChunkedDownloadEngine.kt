@@ -79,8 +79,10 @@ class ChunkedDownloadEngine(
         @Volatile var lastTotalBps: Long = 0L,
     )
 
+    private val initJob: Job
+
     init {
-        scope.launch {
+        initJob = scope.launch {
             dao.pauseAllInterrupted()
             cleanupStaleTempFiles()
         }
@@ -173,7 +175,10 @@ class ChunkedDownloadEngine(
             Formatters.classifyMediaKind(mimeType, fileName)
         }
         val shouldExtractAudio = sourceKind != SourceKind.YTDLP &&
-            outputFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) &&
+            outputFormat in setOf(
+                OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV,
+                OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG,
+            ) &&
             !mimeType.startsWith("audio/", ignoreCase = true)
 
         val finalName = when {
@@ -302,6 +307,7 @@ class ChunkedDownloadEngine(
                 }
             }
             dao.deleteDownloadById(id)
+            _speedHistories.update { it - id }
         }
     }
 
@@ -334,6 +340,7 @@ class ChunkedDownloadEngine(
     }
 
     private suspend fun runDownload(id: Long) {
+        initJob.join()
         var entity = dao.getDownload(id) ?: return
         val settings = settingsRepository.settings.first()
         val clients = networkManager.prepareActiveClients(
@@ -532,10 +539,17 @@ class ChunkedDownloadEngine(
             )
             val resolved = resolvedRes.getOrNull()
             if (resolved != null && !resolved.videoOrPrimary.isHls) {
-                val directOk = runCatching {
+                val directOk = try {
                     downloadResolvedStreamsDualChunked(entity, resolved, clients, tracker, outFormat)
-                }.getOrDefault(false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("BoltFetch", "Phase-1 dual download fell back to yt-dlp: ${e.message}")
+                    false
+                }
                 if (directOk) return
+            } else if (resolvedRes.isFailure) {
+                android.util.Log.w("BoltFetch", "Direct stream resolve skipped: ${resolvedRes.exceptionOrNull()?.message}")
             }
         }
 
@@ -635,15 +649,28 @@ class ChunkedDownloadEngine(
         val audioPart = resolved.separateAudio
 
         // Probe primary video & separate audio streams in PARALLEL to cut start time in half!
+        // Try primary lane first, then fallback to secondary lane if available.
         val (probe, audioProbe) = coroutineScope {
-            val vDef = async(Dispatchers.IO) { probeDirectPart(clients.first().client, primaryPart) }
+            val vDef = async(Dispatchers.IO) {
+                probeDirectPart(clients.first().client, primaryPart)
+                    ?: if (clients.size >= 2) probeDirectPart(clients[1].client, primaryPart) else null
+            }
             val aDef = if (audioPart != null) {
-                async(Dispatchers.IO) { probeDirectPart(clients.first().client, audioPart) }
+                async(Dispatchers.IO) {
+                    probeDirectPart(clients.first().client, audioPart)
+                        ?: if (clients.size >= 2) probeDirectPart(clients[1].client, audioPart) else null
+                }
             } else null
             vDef.await() to aDef?.await()
         }
-        if (probe == null) return false
-        if (audioPart != null && audioProbe == null) return false
+        if (probe == null) {
+            android.util.Log.w("BoltFetch", "Primary stream probe returned null for ${primaryPart.url.take(80)}")
+            return false
+        }
+        if (audioPart != null && audioProbe == null) {
+            android.util.Log.w("BoltFetch", "Audio stream probe returned null for ${audioPart.url.take(80)}")
+            return false
+        }
 
         val primaryTotal = probe.totalBytes
         val audioTotal = audioProbe?.totalBytes ?: 0L
@@ -680,14 +707,29 @@ class ChunkedDownloadEngine(
 
             // Download primary video stream AND separate audio stream CONCURRENTLY using TRUE
             // parallel bounded byte-range chunks across ALL active networks (Wi-Fi + Mobile Data).
-            // Bounding googlevideo.com Range windows to 1-2 MB prevents YouTube's single-stream
-            // 32 KB/s throttle from ever triggering (especially on the final audio track!).
+            // Smart worker budget prevents hammering googlevideo.com with 48 simultaneous TLS sockets:
+            //   - Single radio on YouTube: up to 12 total workers (8-10 video + 2-4 audio)
+            //   - Dual radio on YouTube:   up to 24 total workers split across Wi-Fi + Mobile Data
+            //   - Non-YouTube CDNs:        full requested chunk count up to 32
+            val isYtCdn = isThrottledCdnUrl(primaryPart.url)
+            val hasSeparateAudio = audioPart != null && audioTemp != null && audioProbe != null
+            val maxTotalWorkers = when {
+                isYtCdn && clients.size >= 2 -> entity.chunkCount.coerceIn(4, 24)
+                isYtCdn -> entity.chunkCount.coerceIn(4, 12)
+                else -> entity.chunkCount.coerceIn(1, 32)
+            }
+            val audioWorkerBudget = if (hasSeparateAudio && audioProbe!!.supportsRanges && audioTotal > 0L) {
+                if (isYtCdn) (maxTotalWorkers / 4).coerceIn(2, if (clients.size >= 2) 6 else 4)
+                else (maxTotalWorkers / 4).coerceIn(2, 8)
+            } else 0
+            val videoWorkerBudget = (maxTotalWorkers - audioWorkerBudget).coerceAtLeast(2)
+
             val chunkEntityBase = entity.copy(
                 url = primaryPart.url,
                 supportsRanges = probe.supportsRanges,
                 totalBytes = primaryTotal,
             )
-            val videoWindowBytes = if (probe.supportsRanges && isThrottledCdnUrl(primaryPart.url)) {
+            val videoWindowBytes = if (probe.supportsRanges && isYtCdn) {
                 2L * 1024L * 1024L
             } else 0L
 
@@ -726,13 +768,14 @@ class ChunkedDownloadEngine(
                         persistChunks = true,
                         manageReporter = false,
                         maxRangeWindowBytes = videoWindowBytes,
+                        workerLimit = videoWorkerBudget,
                     )
                 }
 
                 val audioJob = if (audioPart != null && audioTemp != null && audioProbe != null) {
                     launch {
                         if (audioProbe.supportsRanges && audioTotal > 0L) {
-                            val audioChunkCount = entity.chunkCount.coerceIn(4, 16)
+                            val audioChunkCount = audioWorkerBudget.coerceIn(2, 8)
                             val audioChunks = ChunkPlanner.buildByteRangeChunks(
                                 downloadId = id,
                                 totalBytes = audioTotal,
@@ -763,6 +806,7 @@ class ChunkedDownloadEngine(
                                 persistChunks = false,
                                 manageReporter = false,
                                 maxRangeWindowBytes = audioWindowBytes,
+                                workerLimit = audioWorkerBudget,
                             )
                         } else {
                             // Unknown-size / non-range fallback with bounded 1 MB Range windows when supported
@@ -818,14 +862,26 @@ class ChunkedDownloadEngine(
                     downloadedBytes = finalFile.length(),
                     wifiBytesDownloaded = tracker.totalWifiBytes.get(),
                     cellularBytesDownloaded = tracker.totalCellBytes.get(),
-                    extractAudioAfter = outFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV) && !finalMime.startsWith("audio/"),
-                    extractFormat = if (outFormat in setOf(OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV)) outFormat.name else "",
+                    extractAudioAfter = outFormat in setOf(
+                        OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV,
+                        OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG,
+                    ) && !finalMime.startsWith("audio/"),
+                    extractFormat = if (outFormat in setOf(
+                        OutputFormat.M4A, OutputFormat.AAC, OutputFormat.WAV,
+                        OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG,
+                    )) outFormat.name else "",
                 ),
                 sourceFile = finalFile,
                 tracker = tracker,
             )
             return true
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            runCatching { videoTemp.delete() }
+            runCatching { audioTemp?.delete() }
+            runCatching { muxTemp.delete() }
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("BoltFetch", "downloadResolvedStreamsDualChunked failed: ${e.message}")
             runCatching { videoTemp.delete() }
             runCatching { audioTemp?.delete() }
             runCatching { muxTemp.delete() }
@@ -856,8 +912,9 @@ class ChunkedDownloadEngine(
             attempt++
             try {
                 val reqBuilder = Request.Builder().url(audioPart.url)
+                val forbiddenHeaders = setOf("range", "accept-encoding", "host", "connection", "content-length", "transfer-encoding")
                 audioPart.headers.forEach { (k, v) ->
-                    if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
+                    if (k.lowercase() !in forbiddenHeaders) {
                         reqBuilder.header(k, v)
                     }
                 }
@@ -923,12 +980,22 @@ class ChunkedDownloadEngine(
         }
     }
 
-    private fun probeDirectPart(client: okhttp3.OkHttpClient, part: ResolvedStreamPart): DirectPartProbe? = runCatching {
+    private fun probeDirectPart(
+        client: okhttp3.OkHttpClient,
+        part: ResolvedStreamPart,
+        useRange: Boolean = true,
+    ): DirectPartProbe? = runCatching {
         val reqBuilder = Request.Builder().url(part.url)
-        part.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        reqBuilder.header("Range", "bytes=0-0")
+        val forbiddenHeaders = setOf("range", "accept-encoding", "host", "connection", "content-length", "transfer-encoding")
+        part.headers.forEach { (k, v) ->
+            if (k.lowercase() !in forbiddenHeaders) reqBuilder.header(k, v)
+        }
+        if (useRange) reqBuilder.header("Range", "bytes=0-0")
         reqBuilder.header("Accept-Encoding", "identity")
         client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (useRange && resp.code in setOf(400, 416, 501)) {
+                return@use probeDirectPart(client, part, useRange = false)
+            }
             if (!resp.isSuccessful && resp.code != 206) return@use null
             val contentType = resp.header("Content-Type").orEmpty()
             if (contentType.contains("text/html", true) || contentType.contains("mpegurl", true)) return@use null
@@ -1015,8 +1082,14 @@ class ChunkedDownloadEngine(
         val tempFile = File(entity.localTempPath.ifBlank { File(tempDir, "dl_$id.part").absolutePath })
         if (!tempFile.parentFile!!.exists()) tempFile.parentFile!!.mkdirs()
 
-        // Initialize or load persisted chunks
+        // Initialize or load persisted chunks — reset cleanly if the temp file was deleted or truncated
         var chunks = dao.getChunks(id)
+        val tempFileCorrupt = chunks.isNotEmpty() && (!tempFile.exists() || !supportsRanges || (totalBytes > 0L && tempFile.length() < totalBytes))
+        if (tempFileCorrupt) {
+            dao.deleteChunksForDownload(id)
+            runCatching { tempFile.delete() }
+            chunks = emptyList()
+        }
         if (chunks.isEmpty()) {
             chunks = ChunkPlanner.buildByteRangeChunks(
                 downloadId = id,
@@ -1052,17 +1125,43 @@ class ChunkedDownloadEngine(
                 0L, 0L, 0L, tracker.totalWifiBytes.get(), tracker.totalCellBytes.get(),
                 0, 0, null,
             )
-            runDualBondedWorkLoop(
-                entity = entity,
-                chunks = pendingChunks,
-                clients = clients,
-                tempFile = tempFile,
-                tracker = tracker,
-                totalBytesForUi = totalBytes,
-                totalDownloaded = totalDownloaded,
-                extraHeaders = emptyMap(),
-                allowSecondary403Fallback = false,
-            )
+            try {
+                runDualBondedWorkLoop(
+                    entity = entity,
+                    chunks = pendingChunks,
+                    clients = clients,
+                    tempFile = tempFile,
+                    tracker = tracker,
+                    totalBytesForUi = totalBytes,
+                    totalDownloaded = totalDownloaded,
+                    extraHeaders = emptyMap(),
+                    allowSecondary403Fallback = false,
+                )
+            } catch (e: IllegalStateException) {
+                if (supportsRanges && e.message?.contains("ignored byte-range", true) == true) {
+                    // Server claimed range support on probe, then returned HTTP 200 on download:
+                    // fall back cleanly to a single un-ranged stream so it still completes uncorrupted!
+                    dao.deleteChunksForDownload(id)
+                    runCatching { tempFile.delete() }
+                    val singleEntity = entity.copy(supportsRanges = false, chunkCount = 1, downloadedBytes = 0L)
+                    val singleChunk = ChunkPlanner.buildByteRangeChunks(id, totalBytes, 1, false)
+                    dao.insertChunks(singleChunk)
+                    totalDownloaded.set(0L)
+                    runDualBondedWorkLoop(
+                        entity = singleEntity,
+                        chunks = singleChunk,
+                        clients = listOf(clients.first()),
+                        tempFile = tempFile,
+                        tracker = tracker,
+                        totalBytesForUi = totalBytes,
+                        totalDownloaded = totalDownloaded,
+                        extraHeaders = emptyMap(),
+                        allowSecondary403Fallback = false,
+                    )
+                } else {
+                    throw e
+                }
+            }
         }
 
         // Verify completion & finalize
@@ -1102,7 +1201,9 @@ class ChunkedDownloadEngine(
         persistChunks: Boolean = true,
         manageReporter: Boolean = true,
         maxRangeWindowBytes: Long = if (entity.supportsRanges && isThrottledCdnUrl(entity.url)) 2L * 1024L * 1024L else 0L,
+        workerLimit: Int = entity.chunkCount,
     ) {
+        val isSingleChunkMode = !entity.supportsRanges || chunks.size == 1
         val minStealBytes = 256L * 1024L
         val poolLock = Any()
         val pendingQueue = ArrayDeque<DynamicRangeTask>()
@@ -1182,20 +1283,20 @@ class ChunkedDownloadEngine(
             activeTasks.remove(task)
         }
 
+        val effectiveLimit = workerLimit.coerceIn(1, 32)
         val workerBounds = buildList {
             if (clients.size >= 2) {
-                // TRUE simultaneous bonding: run up to 32 workers split across Wi-Fi AND Mobile Data!
-                val total = entity.chunkCount.coerceIn(1, 32)
-                val perLane = (total / 2).coerceIn(1, 16)
+                // TRUE simultaneous bonding: split active workers evenly across Wi-Fi AND Mobile Data!
+                val perLane = (effectiveLimit / 2).coerceIn(1, 16)
                 repeat(perLane) {
                     add(clients[0]) // Wi-Fi lane
                     add(clients[1]) // Cellular lane
                 }
-                if (total % 2 == 1) {
+                if (effectiveLimit % 2 == 1) {
                     add(clients[0])
                 }
             } else {
-                val count = entity.chunkCount.coerceIn(1, 32).coerceAtMost(maxOf(chunks.size, 1))
+                val count = effectiveLimit.coerceAtMost(maxOf(chunks.size, 1))
                 repeat(count) { add(clients.first()) }
             }
         }
@@ -1240,6 +1341,7 @@ class ChunkedDownloadEngine(
                                 extraHeaders = extraHeaders,
                                 persistChunks = persistChunks,
                                 maxRangeWindowBytes = maxRangeWindowBytes,
+                                isSingleChunkMode = isSingleChunkMode,
                             )
                             finishTask(task)
                         } catch (e: Exception) {
@@ -1273,7 +1375,7 @@ class ChunkedDownloadEngine(
                                 pendingQueue.isNotEmpty() || activeTasks.any { !it.done }
                             }
                             if (hasRemainingWork) {
-                                val extraCount = (entity.chunkCount / 2).coerceIn(2, 16)
+                                val extraCount = (effectiveLimit / 2).coerceIn(2, 16)
                                 repeat(extraCount) {
                                     extraWorkerJobs.add(
                                         parentScope.launch(Dispatchers.IO) {
@@ -1290,6 +1392,7 @@ class ChunkedDownloadEngine(
                                                         extraHeaders = extraHeaders,
                                                         persistChunks = persistChunks,
                                                         maxRangeWindowBytes = maxRangeWindowBytes,
+                                                        isSingleChunkMode = isSingleChunkMode,
                                                     )
                                                     finishTask(task)
                                                 } catch (e: Exception) {
@@ -1331,6 +1434,7 @@ class ChunkedDownloadEngine(
         extraHeaders: Map<String, String>,
         persistChunks: Boolean = true,
         maxRangeWindowBytes: Long = 0L,
+        isSingleChunkMode: Boolean = false,
     ) {
         val resumeStart = task.startByte + task.writtenByThisTask.get()
         val initialEnd = task.endByteRef.get()
@@ -1358,6 +1462,9 @@ class ChunkedDownloadEngine(
         var attempt = 0
         var throttleReconnects = 0
         val maxThrottleReconnects = 2
+        var activeWindowBytes = maxRangeWindowBytes
+        val isYtCdn = isThrottledCdnUrl(entity.url)
+        val forbiddenHeaders = setOf("range", "accept-encoding", "host", "connection", "content-length", "transfer-encoding")
         while (true) {
             attempt++
             val currentStart = task.startByte + task.writtenByThisTask.get()
@@ -1365,23 +1472,25 @@ class ChunkedDownloadEngine(
             if (currentEnd > 0L && currentStart > currentEnd) break
 
             val requestEnd = when {
-                entity.supportsRanges && maxRangeWindowBytes > 0L && currentEnd > 0L ->
-                    minOf(currentEnd, currentStart + maxRangeWindowBytes - 1L)
-                entity.supportsRanges && maxRangeWindowBytes > 0L ->
-                    currentStart + maxRangeWindowBytes - 1L
+                entity.supportsRanges && activeWindowBytes > 0L && currentEnd > 0L ->
+                    minOf(currentEnd, currentStart + activeWindowBytes - 1L)
+                entity.supportsRanges && activeWindowBytes > 0L ->
+                    currentStart + activeWindowBytes - 1L
                 else -> currentEnd
             }
 
             val reqBuilder = Request.Builder()
                 .url(entity.url)
-                .header("User-Agent", LinkInspector.MOBILE_UA)
                 .header("Accept-Encoding", "identity")
+            if (extraHeaders.keys.none { it.equals("User-Agent", true) }) {
+                reqBuilder.header("User-Agent", LinkInspector.MOBILE_UA)
+            }
             extraHeaders.forEach { (k, v) ->
-                if (!k.equals("Range", true) && !k.equals("Accept-Encoding", true)) {
+                if (k.lowercase() !in forbiddenHeaders) {
                     reqBuilder.header(k, v)
                 }
             }
-            if (!entity.refererUrl.isNullOrBlank() && extraHeaders.keys.none { it.equals("Referer", true) }) {
+            if (!entity.refererUrl.isNullOrBlank() && extraHeaders.keys.none { it.equals("Referer", true) } && !isYtCdn) {
                 reqBuilder.header("Referer", entity.refererUrl)
             }
             if (entity.supportsRanges && requestEnd > 0L) {
@@ -1399,11 +1508,20 @@ class ChunkedDownloadEngine(
                     if (resp.code == 429) {
                         throw IllegalStateException("Rate-limited (HTTP 429). Lower chunks to 4–8 and retry.")
                     }
+                    if ((resp.code == 400 || resp.code == 416) && activeWindowBytes > 0L && attempt == 1 && task.writtenByThisTask.get() == 0L) {
+                        // Server disliked bounded Range window; retry with open-ended Range once
+                        activeWindowBytes = 0L
+                        return@use -1L
+                    }
                     if (resp.code == 416) {
                         return@use 0L
                     }
                     if (!resp.isSuccessful && resp.code != 206) {
                         throw IllegalStateException("Chunk #${task.dbChunkIndex} failed: HTTP ${resp.code}")
+                    }
+                    // CRITICAL: Never let parallel workers overwrite offset 0 when a server ignores Range and returns 200 OK!
+                    if (resp.code != 206 && (!isSingleChunkMode || task.startByte > 0L)) {
+                        throw IllegalStateException("Server ignored byte-range header (HTTP ${resp.code})")
                     }
                     val body = resp.body ?: throw IllegalStateException("Empty body for chunk #${task.dbChunkIndex}")
                     val writeBase = if (resp.code == 206) currentStart else 0L
@@ -1507,13 +1625,14 @@ class ChunkedDownloadEngine(
                                         break
                                     }
 
-                                    // Anti-throttle recovery: if a CDN throttles a single socket below 100 KB/s
-                                    // after 3.5 s, cycle a fresh Range request on the keep-alive pool.
-                                    if (entity.supportsRanges && throttleReconnects < maxThrottleReconnects) {
+                                    // Anti-throttle recovery ONLY for known throttled CDNs (googlevideo.com):
+                                    // avoids thrashing TLS sockets on legitimately slow mobile data connections.
+                                    if (isYtCdn && entity.supportsRanges && throttleReconnects < maxThrottleReconnects) {
                                         val elapsedMs = now - reqStartMs
-                                        if (elapsedMs >= 3500L && bytesThisRequest >= 128L * 1024L) {
+                                        val remInWindow = if (requestEnd > 0L) (requestEnd - (currentStart + bytesThisRequest) + 1L) else Long.MAX_VALUE
+                                        if (elapsedMs >= 5000L && bytesThisRequest >= 128L * 1024L && remInWindow > 256L * 1024L) {
                                             val avgBps = (bytesThisRequest * 1000L) / elapsedMs
-                                            if (avgBps < 100L * 1024L) {
+                                            if (avgBps < 80L * 1024L) {
                                                 throttleReconnect = true
                                                 throttleReconnects++
                                                 break
@@ -1535,7 +1654,7 @@ class ChunkedDownloadEngine(
                         attempt = 0
                         val moreToFetch = resp.code == 206 && (
                             throttleReconnect ||
-                                (maxRangeWindowBytes > 0L && (currentEnd <= 0L || (task.startByte + task.writtenByThisTask.get()) <= currentEnd))
+                                (activeWindowBytes > 0L && (currentEnd <= 0L || (task.startByte + task.writtenByThisTask.get()) <= currentEnd))
                             )
                         if (moreToFetch) -1L else 0L
                     } else {
@@ -1846,17 +1965,22 @@ class ChunkedDownloadEngine(
                 0L, 0L, 0L, tracker.totalWifiBytes.get(), tracker.totalCellBytes.get(),
                 entity.completedSegments, entity.totalSegments, null,
             )
-            val ext = if (entity.extractFormat == OutputFormat.WAV.name) "wav" else "m4a"
+            val targetFmt = runCatching { OutputFormat.valueOf(entity.extractFormat) }.getOrDefault(OutputFormat.M4A)
+            val ext = targetFmt.extension.ifBlank { "m4a" }
             val audioFile = File(tempDir, "audio_${entity.id}.$ext")
-            val ok = if (ext == "wav") {
-                OnDeviceAudioExtractor.extractToWav(context, null, sourceFile, audioFile)
-            } else {
-                OnDeviceAudioExtractor.extractToM4a(context, null, sourceFile, audioFile)
+            val ok = when (targetFmt) {
+                OutputFormat.WAV -> OnDeviceAudioExtractor.extractToWav(context, null, sourceFile, audioFile) ||
+                    youtubeDLEngine.convertAudioWithFfmpeg(sourceFile, audioFile, targetFmt)
+                OutputFormat.M4A -> OnDeviceAudioExtractor.extractToM4a(context, null, sourceFile, audioFile) ||
+                    youtubeDLEngine.convertAudioWithFfmpeg(sourceFile, audioFile, targetFmt)
+                OutputFormat.AAC, OutputFormat.MP3, OutputFormat.FLAC, OutputFormat.OGG ->
+                    youtubeDLEngine.convertAudioWithFfmpeg(sourceFile, audioFile, targetFmt)
+                else -> OnDeviceAudioExtractor.extractToM4a(context, null, sourceFile, audioFile)
             }
             if (ok) {
                 finalFile = audioFile
                 finalName = Formatters.replaceExtension(entity.fileName, ext)
-                finalMime = if (ext == "wav") "audio/wav" else "audio/mp4"
+                finalMime = Formatters.guessMimeType(finalName)
                 runCatching { sourceFile.delete() }
             }
         }

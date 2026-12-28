@@ -151,15 +151,18 @@ class LinkInspector(
         val eTag: String?,
     )
 
-    private fun probeUrl(url: String, referer: String?): ProbeResult {
+    private fun probeUrl(url: String, referer: String?, useRange: Boolean = true): ProbeResult {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", MOBILE_UA)
             .header("Accept", "*/*")
-            .header("Range", "bytes=0-0")
+        if (useRange) reqBuilder.header("Range", "bytes=0-0")
         if (!referer.isNullOrBlank()) reqBuilder.header("Referer", referer)
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (useRange && resp.code in setOf(400, 416, 501)) {
+                return probeUrl(url, referer, useRange = false)
+            }
             val finalUrl = resp.request.url.toString()
             val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
                 .ifBlank { Formatters.guessMimeType(finalUrl) }

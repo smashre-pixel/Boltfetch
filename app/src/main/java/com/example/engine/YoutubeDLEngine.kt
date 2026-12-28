@@ -59,6 +59,7 @@ class YoutubeDLEngine(private val context: Context) {
 
     private val initMutex = Mutex()
     @Volatile private var initialized = false
+    @Volatile private var lastInitError: String = ""
     @Volatile private var attemptedAutoUpdate = false
     @Volatile private var attemptedNightlyUpdate = false
     private val workRoot = File(context.filesDir, "ytdlp_work").apply { if (!exists()) mkdirs() }
@@ -104,8 +105,13 @@ class YoutubeDLEngine(private val context: Context) {
                 YoutubeDL.getInstance().init(context)
                 runCatching { FFmpeg.getInstance().init(context) }
                 initialized = true
+                lastInitError = ""
                 true
-            } catch (_: Exception) {
+            } catch (e: UnsatisfiedLinkError) {
+                lastInitError = "Incompatible native library: ${e.message ?: "link error"}"
+                false
+            } catch (e: Exception) {
+                lastInitError = e.message ?: "Initialization failed"
                 false
             }
         }
@@ -134,7 +140,9 @@ class YoutubeDLEngine(private val context: Context) {
 
     suspend fun inspect(rawUrl: String): Result<InspectedLink> = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) {
-            return@withContext Result.failure(IllegalStateException("yt-dlp engine failed to initialize."))
+            return@withContext Result.failure(
+                IllegalStateException("yt-dlp engine failed to initialize${if (lastInitError.isNotBlank()) ": $lastInitError" else "."}")
+            )
         }
         val url = resolveRedirectsIfNeeded(rawUrl)
         val strategies = buildInspectStrategies(url)
@@ -263,28 +271,116 @@ class YoutubeDLEngine(private val context: Context) {
         Result.failure(IllegalStateException("No direct chunkable stream URL resolved."))
     }
 
+    private fun resolveFfmpegLibPaths(): String {
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val paths = listOfNotNull(
+            File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib").takeIf { it.exists() }?.absolutePath,
+            File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib").takeIf { it.exists() }?.absolutePath,
+            nativeDir?.takeIf { it.isNotBlank() },
+        )
+        return paths.distinct().joinToString(":")
+    }
+
     /**
-     * Muxes separate downloaded video + audio files using bundled FFmpeg binary (fallback when MediaMuxer
-     * cannot handle codec/container combo like VP9/Opus).
+     * Muxes separate downloaded video + audio files using bundled FFmpeg binary.
+     * Tries lossless stream copy first; if container/codec combo fails (e.g. Opus audio in MP4),
+     * retries automatically with AAC audio re-encode so the downloaded video is never wasted!
      */
     suspend fun muxWithFfmpeg(videoFile: File, audioFile: File, outputFile: File): Boolean = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) return@withContext false
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val ffmpegBin = File(nativeDir, "libffmpeg.so")
         if (!ffmpegBin.exists()) return@withContext false
-        runCatching {
-            val pb = ProcessBuilder(
-                ffmpegBin.absolutePath,
-                "-y",
+
+        val libPath = resolveFfmpegLibPaths()
+        fun runCmd(vararg args: String): Boolean = runCatching {
+            val pb = ProcessBuilder(args.toList())
+            pb.redirectErrorStream(true)
+            pb.environment()["LD_LIBRARY_PATH"] = listOfNotNull(
+                libPath.takeIf { it.isNotBlank() },
+                pb.environment()["LD_LIBRARY_PATH"],
+            ).joinToString(":")
+            val proc = pb.start()
+            proc.inputStream.bufferedReader().use { it.readText() }
+            val code = proc.waitFor()
+            code == 0 && outputFile.exists() && outputFile.length() > 0L
+        }.getOrDefault(false)
+
+        val isMp4Like = outputFile.extension.equals("mp4", true) || outputFile.extension.equals("m4v", true)
+        val copyOk = if (isMp4Like) {
+            runCmd(
+                ffmpegBin.absolutePath, "-y",
                 "-i", videoFile.absolutePath,
                 "-i", audioFile.absolutePath,
                 "-c", "copy",
                 "-movflags", "+faststart",
                 outputFile.absolutePath,
             )
+        } else {
+            runCmd(
+                ffmpegBin.absolutePath, "-y",
+                "-i", videoFile.absolutePath,
+                "-i", audioFile.absolutePath,
+                "-c", "copy",
+                outputFile.absolutePath,
+            )
+        }
+        if (copyOk) return@withContext true
+
+        // Fallback: keep video stream untouched, transcode audio to universal AAC/Opus
+        runCatching { outputFile.delete() }
+        if (isMp4Like) {
+            runCmd(
+                ffmpegBin.absolutePath, "-y",
+                "-i", videoFile.absolutePath,
+                "-i", audioFile.absolutePath,
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                outputFile.absolutePath,
+            )
+        } else {
+            false
+        }
+    }
+
+    /**
+     * Converts any downloaded video/audio file to MP3, M4A, AAC, WAV, FLAC, or OGG via bundled FFmpeg.
+     */
+    suspend fun convertAudioWithFfmpeg(
+        sourceFile: File,
+        outputFile: File,
+        targetFormat: OutputFormat,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!ensureInitialized()) return@withContext false
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+        val ffmpegBin = File(nativeDir, "libffmpeg.so")
+        if (!ffmpegBin.exists()) return@withContext false
+
+        val codecArgs = when (targetFormat) {
+            OutputFormat.MP3 -> listOf("-vn", "-c:a", "libmp3lame", "-q:a", "0")
+            OutputFormat.M4A -> listOf("-vn", "-c:a", "aac", "-b:a", "192k")
+            OutputFormat.AAC -> listOf("-vn", "-c:a", "aac", "-b:a", "192k")
+            OutputFormat.FLAC -> listOf("-vn", "-c:a", "flac")
+            OutputFormat.OGG -> listOf("-vn", "-c:a", "libvorbis", "-q:a", "6")
+            OutputFormat.WAV -> listOf("-vn", "-c:a", "pcm_s16le")
+            else -> listOf("-vn", "-c:a", "aac", "-b:a", "192k")
+        }
+        val cmd = buildList {
+            add(ffmpegBin.absolutePath)
+            add("-y")
+            add("-i")
+            add(sourceFile.absolutePath)
+            addAll(codecArgs)
+            add(outputFile.absolutePath)
+        }
+        val libPath = resolveFfmpegLibPaths()
+        runCatching {
+            val pb = ProcessBuilder(cmd)
             pb.redirectErrorStream(true)
             pb.environment()["LD_LIBRARY_PATH"] = listOfNotNull(
-                nativeDir.absolutePath,
+                libPath.takeIf { it.isNotBlank() },
                 pb.environment()["LD_LIBRARY_PATH"],
             ).joinToString(":")
             val proc = pb.start()
@@ -321,9 +417,10 @@ class YoutubeDLEngine(private val context: Context) {
             else "best[ext=mp4]/best"
         }
 
-        // Cap Python yt-dlp fragments at 8 to prevent GIL/TLS stalls on mobile carriers;
-        // native OkHttp chunk engine still uses the full 32 parallel connections.
-        val safeFragments = chunkCount.coerceIn(1, 8)
+        // Cap Python yt-dlp fragments (4 on YouTube to prevent GIL/403 stalls, 8 on other sites);
+        // BoltFetch's native OkHttp dual-network chunk engine uses full Wi-Fi + Mobile Data bonding.
+        val isYt = Formatters.isYouTubeUrl(url)
+        val safeFragments = chunkCount.coerceIn(1, if (isYt) 4 else 8)
         val strategies = buildDownloadStrategies(url, formatSelector, progressiveFallback, isAudioTarget, safeFragments)
         var lastError: Exception? = null
 
@@ -351,7 +448,8 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--geo-bypass")
                     addOption("--newline")
                     addOption("--socket-timeout", "15")
-                    addOption("--http-chunk-size", "10M")
+                    // Only apply bounded HTTP chunking on YouTube to beat its single-stream 32 KB/s throttle
+                    if (isYt) addOption("--http-chunk-size", "2M")
                     if (strategy.forceIpv4) addOption("--force-ipv4")
                     if (strategy.clearCache) addOption("--rm-cache-dir")
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
@@ -465,8 +563,8 @@ class YoutubeDLEngine(private val context: Context) {
 
     private fun buildInspectStrategies(url: String): List<InspectStrategy> = when {
         Formatters.isYouTubeUrl(url) -> listOf(
-            InspectStrategy(url),
             InspectStrategy(url, extractorArgs = "youtube:player_client=android_vr"),
+            InspectStrategy(url),
             InspectStrategy(url, extractorArgs = "youtube:player_client=ios,mweb"),
             InspectStrategy(url, extractorArgs = "youtube:player_client=tv_embedded,web_safari"),
         )
@@ -477,6 +575,10 @@ class YoutubeDLEngine(private val context: Context) {
         Formatters.isInstagramUrl(url) -> listOf(
             InspectStrategy(url, userAgent = DESKTOP_UA, referer = "https://www.instagram.com/"),
             InspectStrategy(url, userAgent = MOBILE_UA, referer = "https://www.instagram.com/"),
+        )
+        Formatters.extractHostLabel(url) == "X / Twitter" -> listOf(
+            InspectStrategy(url, userAgent = DESKTOP_UA, referer = "https://x.com/"),
+            InspectStrategy(url, userAgent = MOBILE_UA, referer = "https://x.com/"),
         )
         else -> listOf(
             InspectStrategy(url, userAgent = DESKTOP_UA),
@@ -496,8 +598,8 @@ class YoutubeDLEngine(private val context: Context) {
         }
         return when {
             Formatters.isYouTubeUrl(url) -> listOf(
-                DownloadStrategy(url, primarySelector, false, safeFragments),
-                DownloadStrategy(url, primarySelector, false, 2, extractorArgs = "youtube:player_client=android_vr"),
+                DownloadStrategy(url, primarySelector, false, safeFragments, extractorArgs = "youtube:player_client=android_vr"),
+                DownloadStrategy(url, primarySelector, false, 2),
                 DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=ios,mweb"),
                 DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=tv_embedded,web_safari", updateChannel = YoutubeDL.UpdateChannel.STABLE),
                 DownloadStrategy(url, "best[ext=mp4]/best", true, 1, forceIpv4 = true, updateChannel = YoutubeDL.UpdateChannel.NIGHTLY),
@@ -511,6 +613,10 @@ class YoutubeDLEngine(private val context: Context) {
                 DownloadStrategy(url, if (isAudioTarget) "bestaudio/best" else "best[ext=mp4]/bestvideo+bestaudio/best", false, safeFragments, userAgent = DESKTOP_UA, referer = "https://www.instagram.com/"),
                 DownloadStrategy(url, progressiveFallback, true, 1, userAgent = MOBILE_UA, referer = "https://www.instagram.com/"),
                 DownloadStrategy(url, "best", true, 1, userAgent = DESKTOP_UA, referer = "https://www.instagram.com/", updateChannel = YoutubeDL.UpdateChannel.STABLE),
+            )
+            Formatters.extractHostLabel(url) == "X / Twitter" -> listOf(
+                DownloadStrategy(url, if (isAudioTarget) "bestaudio/best" else "best[ext=mp4]/bestvideo+bestaudio/best", false, safeFragments, userAgent = DESKTOP_UA, referer = "https://x.com/"),
+                DownloadStrategy(url, progressiveFallback, true, 1, userAgent = MOBILE_UA, referer = "https://x.com/", updateChannel = YoutubeDL.UpdateChannel.STABLE),
             )
             else -> listOf(
                 DownloadStrategy(url, primarySelector, false, safeFragments, userAgent = DESKTOP_UA),
@@ -535,13 +641,31 @@ class YoutubeDLEngine(private val context: Context) {
         val maxHeight = Regex("""height<=(\d+)""").find(formatSelector)?.groupValues?.get(1)?.toIntOrNull()
 
         val cachedCookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+        val pageHost = runCatching { Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.US).removePrefix("www.").removePrefix("m.") }.getOrDefault("")
 
         fun buildHeaders(f: VideoFormat): Map<String, String> {
             val map = linkedMapOf<String, String>()
-            map["User-Agent"] = DESKTOP_UA
-            map["Referer"] = pageUrl
-            if (!cachedCookie.isNullOrBlank()) map["Cookie"] = cachedCookie
-            f.httpHeaders?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) map[k] = v }
+            val urlHost = runCatching { Uri.parse(f.url.orEmpty()).host.orEmpty().lowercase(Locale.US) }.getOrDefault("")
+            val isGoogleVideo = urlHost.contains("googlevideo.com")
+            // CRITICAL: Never send youtube.com Cookies or mismatched Referer to signed googlevideo.com
+            // URLs (triggers instant HTTP 403 on android_vr/ios/mweb streams!).
+            if (!isGoogleVideo) {
+                map["User-Agent"] = DESKTOP_UA
+                map["Referer"] = pageUrl
+                val sameSite = pageHost.isNotBlank() && (urlHost == pageHost || urlHost.endsWith(".$pageHost"))
+                if (sameSite && !cachedCookie.isNullOrBlank()) {
+                    map["Cookie"] = cachedCookie
+                }
+            }
+            val forbidden = setOf("host", "connection", "content-length", "transfer-encoding")
+            f.httpHeaders?.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank() && k.lowercase(Locale.US) !in forbidden) {
+                    map[k] = v
+                }
+            }
+            if (isGoogleVideo && map.keys.none { it.equals("User-Agent", true) }) {
+                map["User-Agent"] = DESKTOP_UA
+            }
             return map
         }
 
@@ -559,10 +683,20 @@ class YoutubeDLEngine(private val context: Context) {
             )
         }
 
-        // Skip manifest/HLS/DASH fragments when picking direct byte-range chunkable streams
+        // Skip manifest/HLS/DASH fragments and storyboard thumbnails when picking direct byte-range chunkable streams
         val directFormats = formats.filter { f ->
             val u = f.url.orEmpty().lowercase(Locale.US)
-            !u.contains(".m3u8") && !u.contains(".mpd") && !u.contains("/hls_playlist/") && !u.contains("manifest.googlevideo.com")
+            val ext = f.ext.orEmpty().lowercase(Locale.US)
+            val hasMedia = (f.vcodec != "none" && !f.vcodec.isNullOrBlank()) ||
+                (f.acodec != "none" && !f.acodec.isNullOrBlank()) ||
+                ext in setOf("mp4", "webm", "mkv", "m4a", "aac", "mp3", "mov")
+            hasMedia &&
+                ext != "mhtml" &&
+                !u.contains("storyboard") &&
+                !u.contains(".m3u8") &&
+                !u.contains(".mpd") &&
+                !u.contains("/hls_playlist/") &&
+                !u.contains("manifest.googlevideo.com")
         }
 
         if (isAudioTarget) {
@@ -596,29 +730,43 @@ class YoutubeDLEngine(private val context: Context) {
             .sortedWith(
                 compareByDescending<VideoFormat> { it.height }
                     .thenByDescending { it.ext.equals("mp4", true) }
+                    .thenByDescending { it.vcodec?.startsWith("avc", true) == true }
                     .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
             )
             .firstOrNull()
 
-        // If progressive matches requested resolution (or within one step), use it directly!
+        // If progressive matches requested resolution, use it directly!
         if (combined != null && (videoOnly == null || combined.height >= videoOnly.height)) {
             return ResolvedMediaStreams(
                 videoOrPrimary = toPart(combined),
                 separateAudio = null,
-                finalExtension = combined.ext?.takeIf { it.isNotBlank() } ?: "mp4",
+                finalExtension = when (outputFormat) {
+                    OutputFormat.MKV -> "mkv"
+                    OutputFormat.WEBM -> if (combined.ext.equals("webm", true)) "webm" else combined.ext ?: "mp4"
+                    else -> combined.ext?.takeIf { it.isNotBlank() } ?: "mp4"
+                },
             )
         }
 
         if (videoOnly != null) {
+            val preferM4a = outputFormat != OutputFormat.WEBM
             val bestAudio = directFormats
                 .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
-                .sortedWith(compareByDescending<VideoFormat> { it.ext.equals("m4a", true) }.thenByDescending { it.abr })
+                .sortedWith(
+                    compareByDescending<VideoFormat> { if (preferM4a) it.ext.equals("m4a", true) else it.ext.equals("webm", true) }
+                        .thenByDescending { it.abr }
+                )
                 .firstOrNull()
             if (bestAudio != null) {
+                val targetExt = when (outputFormat) {
+                    OutputFormat.MKV -> "mkv"
+                    OutputFormat.WEBM -> if (videoOnly.ext.equals("webm", true) && bestAudio.ext.equals("webm", true)) "webm" else "mkv"
+                    else -> "mp4"
+                }
                 return ResolvedMediaStreams(
                     videoOrPrimary = toPart(videoOnly),
                     separateAudio = toPart(bestAudio),
-                    finalExtension = if (outputFormat == OutputFormat.MKV) "mkv" else "mp4",
+                    finalExtension = targetExt,
                 )
             }
         }
@@ -674,7 +822,10 @@ class YoutubeDLEngine(private val context: Context) {
             url.contains("instagr.am", ignoreCase = true) ||
             url.contains("ig.me", ignoreCase = true) ||
             url.contains("vt.tiktok.com", ignoreCase = true) ||
-            url.contains("vm.tiktok.com", ignoreCase = true)
+            url.contains("vm.tiktok.com", ignoreCase = true) ||
+            url.contains("://t.co/", ignoreCase = true) ||
+            url.contains("://redd.it/", ignoreCase = true) ||
+            url.contains("://pin.it/", ignoreCase = true)
         if (!needsResolve) return url
         return runCatching {
             val req = Request.Builder()

@@ -61,6 +61,8 @@ class TorrentEngine(private val context: Context) {
         "udp://open.tracker.cl:1337/announce",
         "udp://tracker.openbittorrent.com:6969/announce",
         "udp://explodie.org:6969/announce",
+        "http://tracker.opentrackr.org:1337/announce",
+        "https://tracker.tamersunion.org:443/announce",
         "http://tracker.openbittorrent.com:80/announce",
         "udp://tracker.moeking.me:6969/announce",
     ).joinToString(",")
@@ -152,6 +154,10 @@ class TorrentEngine(private val context: Context) {
             target
         }
 
+        if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it == null || it }) {
+            return@withContext Result.failure(IllegalStateException("Torrent cancelled"))
+        }
+
         try {
             val cmd = mutableListOf(
                 aria2Bin.absolutePath,
@@ -170,8 +176,8 @@ class TorrentEngine(private val context: Context) {
                 "--enable-peer-exchange=true",
                 "--bt-enable-lpd=true",
                 "--bt-tracker=$defaultTrackers",
-                "--bt-tracker-connect-timeout=15",
-                "--bt-tracker-timeout=15",
+                "--bt-tracker-connect-timeout=10",
+                "--bt-tracker-timeout=10",
                 "--bt-require-crypto=false",
                 "--bt-min-crypto-level=plain",
                 "--bt-max-peers=80",
@@ -262,6 +268,9 @@ class TorrentEngine(private val context: Context) {
                     totalSizeBytes = downloadedFiles.sumOf { it.length() },
                 )
             )
+        } catch (e: UnsatisfiedLinkError) {
+            processes.remove(taskId)
+            Result.failure(IllegalStateException("BitTorrent native engine incompatible with this device: ${e.message ?: "link error"}"))
         } catch (e: Exception) {
             processes.remove(taskId)
             Result.failure(IllegalStateException(e.message ?: "Torrent download error"))
@@ -270,7 +279,12 @@ class TorrentEngine(private val context: Context) {
 
     fun cancel(taskId: Long) {
         processes.remove(taskId)?.let { proc ->
-            runCatching { proc.destroy() }
+            runCatching {
+                proc.destroy()
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            }
         }
     }
 

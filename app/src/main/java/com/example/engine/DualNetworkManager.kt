@@ -43,11 +43,11 @@ class DualNetworkManager(private val context: Context) {
     private val defaultClient: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(
             okhttp3.Dispatcher().apply {
-                maxRequests = 64
-                maxRequestsPerHost = 32
+                maxRequests = 128
+                maxRequestsPerHost = 64
             }
         )
-        .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(48, 2, TimeUnit.MINUTES))
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
@@ -83,12 +83,15 @@ class DualNetworkManager(private val context: Context) {
         }
 
         override fun onLost(network: Network) {
-            synchronized(networkLock) {
+            val lostClient = synchronized(networkLock) {
                 if (wifiNetwork == network) {
+                    val old = wifiClient
                     wifiNetwork = null
                     wifiClient = null
-                }
+                    old
+                } else null
             }
+            lostClient?.let { runCatching { it.connectionPool.evictAll() } }
             refreshStatus()
         }
     }
@@ -127,12 +130,15 @@ class DualNetworkManager(private val context: Context) {
         }
 
         override fun onLost(network: Network) {
-            synchronized(networkLock) {
+            val lostClient = synchronized(networkLock) {
                 if (cellularNetwork == network) {
+                    val old = cellularClient
                     cellularNetwork = null
                     cellularClient = null
-                }
+                    old
+                } else null
             }
+            lostClient?.let { runCatching { it.connectionPool.evictAll() } }
             refreshStatus()
         }
     }
@@ -146,6 +152,7 @@ class DualNetworkManager(private val context: Context) {
     }
 
     @Volatile private var lastRebindMs = 0L
+    @Volatile private var cellularRequestSentAtMs = 0L
     @Volatile private var wifiCallbackActive = false
     @Volatile private var cellularCallbackActive = false
 
@@ -158,9 +165,17 @@ class DualNetworkManager(private val context: Context) {
         val now = System.currentTimeMillis()
         if (now - lastRebindMs >= 3000L) {
             lastRebindMs = now
-            // CRITICAL: NEVER unregister a healthy pending requestNetwork() while Android is waking
-            // the cellular radio — only re-request if it failed/unavailable or wasn't registered yet.
-            if (cellularNetwork == null && !cellularCallbackActive) {
+            // Re-request cellular if inactive OR if the user has mobile data ON and a prior request
+            // stayed silent for >15s (some OEMs drop pending requests when toggled in Quick Settings).
+            val cellStale = cellularNetwork == null &&
+                cellularCallbackActive &&
+                isMobileDataEnabled() &&
+                (now - cellularRequestSentAtMs) > 15_000L
+            if (cellularNetwork == null && (!cellularCallbackActive || cellStale)) {
+                if (cellStale) {
+                    runCatching { cm.unregisterNetworkCallback(cellularCallback) }
+                    cellularCallbackActive = false
+                }
                 requestCellularNetwork()
             }
             if (wifiNetwork == null && !wifiCallbackActive) {
@@ -190,6 +205,7 @@ class DualNetworkManager(private val context: Context) {
 
     private fun requestCellularNetwork() {
         cellularUnavailableReason = ""
+        cellularRequestSentAtMs = System.currentTimeMillis()
         runCatching {
             // Explicitly request an active cellular interface so Android brings up mobile data alongside Wi-Fi
             val cellReq = NetworkRequest.Builder()
@@ -282,9 +298,11 @@ class DualNetworkManager(private val context: Context) {
     @Suppress("DEPRECATION")
     private fun scanExistingNetworks() {
         runCatching {
-            val networks = cm.allNetworks
+            val candidates = LinkedHashSet<Network>()
+            cm.activeNetwork?.let { candidates.add(it) }
+            cm.allNetworks.forEach { candidates.add(it) }
             synchronized(networkLock) {
-                for (net in networks) {
+                for (net in candidates) {
                     val caps = cm.getNetworkCapabilities(net) ?: continue
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && wifiNetwork == null) {
@@ -294,6 +312,7 @@ class DualNetworkManager(private val context: Context) {
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularNetwork == null) {
                         cellularNetwork = net
                         cellularClient = buildBoundClient(net)
+                        cellularUnavailableReason = ""
                     }
                 }
             }
@@ -380,10 +399,10 @@ class DualNetworkManager(private val context: Context) {
         // CRITICAL: Each bound network MUST have its own isolated ConnectionPool & Dispatcher
         // so OkHttp never reuses a Wi-Fi socket for a Cellular request or vice versa.
         val isolatedDispatcher = okhttp3.Dispatcher().apply {
-            maxRequests = 64
-            maxRequestsPerHost = 32
+            maxRequests = 128
+            maxRequestsPerHost = 64
         }
-        val isolatedPool = ConnectionPool(32, 2, TimeUnit.MINUTES)
+        val isolatedPool = ConnectionPool(48, 2, TimeUnit.MINUTES)
         return OkHttpClient.Builder()
             .dispatcher(isolatedDispatcher)
             .connectionPool(isolatedPool)
