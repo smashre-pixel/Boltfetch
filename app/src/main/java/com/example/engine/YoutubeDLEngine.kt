@@ -261,7 +261,7 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--no-warnings")
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
-                    addOption("--socket-timeout", "8")
+                    addOption("--socket-timeout", if (proxyUrl.isNullOrBlank()) "8" else "15")
                     addOption("--retries", "1")
                     if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)

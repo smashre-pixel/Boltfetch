@@ -6,11 +6,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -30,7 +37,8 @@ import java.security.SecureRandom
 import java.util.BitSet
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -49,6 +57,8 @@ import kotlin.random.Random
  */
 class CellularTorrentBooster(
     private val btPort: Int,
+    private val rpcPort: Int,
+    private val rpcSecret: String,
     private val taskDir: File,
     private val initialTorrentFile: File?,
     private val magnetOrUrl: String,
@@ -56,13 +66,15 @@ class CellularTorrentBooster(
     private val cellularNetworkProvider: () -> Network?,
     private val cellularClientProvider: () -> OkHttpClient?,
     private val onCellularBytes: (Long) -> Unit,
+    private val onShutdownRequested: () -> Unit = {},
 ) : Closeable {
 
     companion object {
         private const val TAG = "BoltFetch-BTBoost"
         private const val BLOCK_SIZE = 16 * 1024
-        private const val MAX_CACHE_BYTES = 16L * 1024L * 1024L
-        private const val MAX_CELLULAR_PEERS = 8
+        private const val MAX_CACHE_BYTES = 24L * 1024L * 1024L
+        private const val MAX_CELLULAR_PEERS = 16
+        private const val PEER_RETRY_COOLDOWN_MS = 15_000L
         private const val MSG_CHOKE = 0
         private const val MSG_UNCHOKE = 1
         private const val MSG_INTERESTED = 2
@@ -72,22 +84,28 @@ class CellularTorrentBooster(
         private const val MSG_REQUEST = 6
         private const val MSG_PIECE = 7
         private val PROTOCOL_BYTES = "BitTorrent protocol".toByteArray(Charsets.US_ASCII)
+        private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
     private val stopped = AtomicBoolean(false)
     private val peerId = ByteArray(20).also { arr ->
-        "-BF0150-".toByteArray(Charsets.US_ASCII).copyInto(arr, 0)
+        "-BF0160-".toByteArray(Charsets.US_ASCII).copyInto(arr, 0)
         val rand = ByteArray(12)
         SecureRandom().nextBytes(rand)
         rand.copyInto(arr, 8)
     }
 
+    private val localRpcClient = OkHttpClient.Builder()
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .build()
+
     private val activeSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
     private val pieceCache = ConcurrentHashMap<Int, ByteArray>()
     private val cachedBytes = AtomicLong(0L)
     private val inFlightPieces = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
-    private val discoveredPeers = ConcurrentHashMap<String, Pair<String, Int>>()
-    private val peerQueue = LinkedBlockingQueue<Pair<String, Int>>()
+    private val peerLastQueuedMs = ConcurrentHashMap<String, Long>()
+    private val peerQueue = LinkedBlockingDeque<Pair<String, Int>>()
 
     private val stateLock = Any()
     private var aria2Has = BitSet()
@@ -97,7 +115,15 @@ class CellularTorrentBooster(
 
     fun start(scope: CoroutineScope): Job = scope.launch(Dispatchers.IO) {
         try {
-            val meta = awaitTorrentMetadata() ?: return@launch
+            // Always watch aria2c RPC so we shut it down cleanly when the torrent finishes
+            // even if metadata never arrived or Mobile Data is OFF.
+            val rpcWatcherJob = launch(Dispatchers.IO) { runAria2RpcPeerHarvester() }
+
+            val meta = awaitTorrentMetadata()
+            if (meta == null) {
+                rpcWatcherJob.join()
+                return@launch
+            }
             aria2Has = BitSet(meta.pieceCount)
             Log.i(TAG, "Metadata ready: ${meta.pieceCount} pieces (${meta.totalLength} bytes), hash=${meta.infoHashHex.take(12)}")
 
@@ -105,18 +131,21 @@ class CellularTorrentBooster(
             var activeNet: Network? = null
             while (isActive && !stopped.get() && activeNet == null) {
                 activeNet = cellularNetworkProvider()
-                if (activeNet == null) delay(1500L)
+                if (activeNet == null) delay(1200L)
             }
-            if (!isActive || stopped.get() || activeNet == null) return@launch
+            if (!isActive || stopped.get() || activeNet == null) {
+                rpcWatcherJob.join()
+                return@launch
+            }
 
             // Connect local BEP-3 bridge to aria2c on 127.0.0.1:<btPort>
             val bridgeJob = launch(Dispatchers.IO) { runAria2BridgeLoop(meta) }
 
             // Wait briefly for bridge handshake so we know which pieces aria2c already owns
             var waited = 0
-            while (isActive && !stopped.get() && !bridgeConnected && waited < 10_000) {
-                delay(250L)
-                waited += 250
+            while (isActive && !stopped.get() && !bridgeConnected && waited < 8_000) {
+                delay(200L)
+                waited += 200
             }
 
             // Seed web-seed workers (if single-file web-seed URL exists)
@@ -128,7 +157,7 @@ class CellularTorrentBooster(
                 }
             } else emptyList()
 
-            // Announce to HTTP/HTTPS and BEP-15 UDP trackers strictly over Mobile Data
+            // Announce to ALL HTTP/HTTPS and BEP-15 UDP trackers in PARALLEL strictly over Mobile Data
             val allTrackers = (meta.trackers + defaultTrackers).distinct()
             val trackerJob = launch(Dispatchers.IO) {
                 runTrackerAnnounceLoop(meta, allTrackers)
@@ -142,7 +171,11 @@ class CellularTorrentBooster(
             // Wait until all pieces are owned by aria2c or booster is stopped
             while (isActive && !stopped.get()) {
                 val complete = synchronized(stateLock) { aria2Has.cardinality() >= meta.pieceCount }
-                if (complete) break
+                if (complete) {
+                    delay(800L)
+                    onShutdownRequested()
+                    break
+                }
                 delay(800L)
             }
 
@@ -150,12 +183,121 @@ class CellularTorrentBooster(
             webSeedJobs.forEach { it.cancel() }
             peerJobs.forEach { it.cancel() }
             bridgeJob.cancel()
+            rpcWatcherJob.cancel()
         } catch (_: CancellationException) {
             // Normal stop
         } catch (e: Exception) {
             Log.w(TAG, "Cellular booster stopped gracefully: ${e.message}")
         } finally {
             close()
+        }
+    }
+
+    private fun enqueuePeer(ip: String, port: Int, prioritize: Boolean = false) {
+        if (port !in 1..65535 || ip.isBlank() || ip == "0.0.0.0" || ip.startsWith("127.") || ip == "::1") return
+        val key = "$ip:$port"
+        val now = System.currentTimeMillis()
+        val prev = peerLastQueuedMs[key] ?: 0L
+        if (now - prev < PEER_RETRY_COOLDOWN_MS) return
+        peerLastQueuedMs[key] = now
+        if (prioritize) {
+            peerQueue.offerFirst(ip to port)
+        } else {
+            peerQueue.offerLast(ip to port)
+        }
+    }
+
+    private fun callAria2Rpc(method: String, extraParams: JSONArray = JSONArray()): JSONObject? = runCatching {
+        val params = JSONArray().apply {
+            put("token:$rpcSecret")
+            for (i in 0 until extraParams.length()) put(extraParams.get(i))
+        }
+        val body = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", "bf_boost")
+            put("method", method)
+            put("params", params)
+        }.toString().toRequestBody(JSON_TYPE)
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$rpcPort/jsonrpc")
+            .post(body)
+            .build()
+        localRpcClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) null
+            else resp.body?.string()?.let { JSONObject(it) }
+        }
+    }.getOrNull()
+
+    /**
+     * Polls local aria2c JSON-RPC to:
+     *  1) Immediately harvest LIVE DHT/PEX/tracker seeders (IPv4 & IPv6!) and prioritize them on Mobile Data.
+     *  2) Cleanly call aria2.shutdown once the torrent finishes (since --enable-rpc keeps aria2c alive).
+     */
+    private suspend fun runAria2RpcPeerHarvester() {
+        var sawActiveNonMetadata = false
+        var emptyTicksAfterActive = 0
+        while (!stopped.get()) {
+            val activeJson = callAria2Rpc(
+                "aria2.tellActive",
+                JSONArray().apply {
+                    put(JSONArray().apply {
+                        put("gid"); put("status"); put("totalLength"); put("completedLength"); put("bittorrent")
+                    })
+                },
+            )
+            val activeArr = activeJson?.optJSONArray("result")
+            if (activeArr != null && activeArr.length() > 0) {
+                emptyTicksAfterActive = 0
+                for (i in 0 until activeArr.length()) {
+                    val item = activeArr.optJSONObject(i) ?: continue
+                    val gid = item.optString("gid")
+                    val total = item.optString("totalLength").toLongOrNull() ?: 0L
+                    val hasBtInfo = item.optJSONObject("bittorrent")?.has("info") == true
+                    if (hasBtInfo && total > 0L) sawActiveNonMetadata = true
+                    if (gid.isNotBlank() && cellularNetworkProvider() != null) {
+                        val peersResp = callAria2Rpc("aria2.getPeers", JSONArray().apply { put(gid) })
+                        val peersArr = peersResp?.optJSONArray("result")
+                        if (peersArr != null) {
+                            var added = 0
+                            for (j in 0 until peersArr.length()) {
+                                val p = peersArr.optJSONObject(j) ?: continue
+                                val ip = p.optString("ip")
+                                val port = p.optString("port").toIntOrNull() ?: 0
+                                val isSeeder = p.optString("seeder") == "true"
+                                val isUnchoking = p.optString("peerChoking") == "false"
+                                if (ip.isNotBlank() && port in 1..65535) {
+                                    enqueuePeer(ip, port, prioritize = isSeeder || isUnchoking)
+                                    added++
+                                }
+                            }
+                            if (added > 0) {
+                                Log.i(TAG, "Harvested $added live peer(s) from aria2c RPC for Mobile Data")
+                            }
+                        }
+                    }
+                }
+            } else if (sawActiveNonMetadata) {
+                // Verify via tellStopped if the torrent actually completed
+                val stoppedJson = callAria2Rpc(
+                    "aria2.tellStopped",
+                    JSONArray().apply {
+                        put(0); put(5)
+                        put(JSONArray().apply { put("gid"); put("status"); put("bittorrent") })
+                    },
+                )
+                val stoppedArr = stoppedJson?.optJSONArray("result")
+                val hasCompleted = (0 until (stoppedArr?.length() ?: 0)).any { idx ->
+                    val o = stoppedArr?.optJSONObject(idx)
+                    o?.optString("status") == "complete" && o.optJSONObject("bittorrent")?.has("info") == true
+                }
+                emptyTicksAfterActive++
+                if (hasCompleted || emptyTicksAfterActive >= 4) {
+                    Log.i(TAG, "Torrent complete — requesting clean aria2c RPC shutdown")
+                    onShutdownRequested()
+                    break
+                }
+            }
+            delay(1500L)
         }
     }
 
@@ -297,27 +439,27 @@ class CellularTorrentBooster(
             val cellNet = cellularNetworkProvider()
             val cellClient = cellularClientProvider()
             if (cellNet != null) {
-                for (tr in trackers) {
-                    if (stopped.get()) break
-                    val peers = runCatching {
-                        when {
-                            tr.startsWith("http://", true) || tr.startsWith("https://", true) ->
-                                if (cellClient != null) queryHttpTracker(cellClient, tr, meta) else emptyList()
-                            tr.startsWith("udp://", true) ->
-                                queryUdpTracker(cellNet, tr, meta)
-                            else -> emptyList()
+                // Query ALL HTTP/HTTPS and UDP trackers in PARALLEL so slow/blocked UDP trackers
+                // never stall peer discovery for 40+ seconds!
+                coroutineScope {
+                    trackers.map { tr ->
+                        async(Dispatchers.IO) {
+                            runCatching {
+                                when {
+                                    tr.startsWith("http://", true) || tr.startsWith("https://", true) ->
+                                        if (cellClient != null) queryHttpTracker(cellClient, tr, meta) else emptyList()
+                                    tr.startsWith("udp://", true) ->
+                                        queryUdpTracker(cellNet, tr, meta)
+                                    else -> emptyList()
+                                }
+                            }.getOrDefault(emptyList())
                         }
-                    }.getOrDefault(emptyList())
-
-                    for (p in peers) {
-                        val key = "${p.first}:${p.second}"
-                        if (discoveredPeers.putIfAbsent(key, p) == null) {
-                            peerQueue.offer(p)
-                        }
+                    }.awaitAll().flatten().forEach { (ip, port) ->
+                        enqueuePeer(ip, port, prioritize = false)
                     }
                 }
             }
-            delay(25_000L)
+            delay(20_000L)
         }
     }
 
@@ -330,20 +472,26 @@ class CellularTorrentBooster(
         val encodedHash = BencodeParser.urlEncodeBytes(meta.infoHash)
         val encodedPeer = BencodeParser.urlEncodeBytes(peerId)
         val left = meta.totalLength
-        val url = "$trackerUrl${sep}info_hash=$encodedHash&peer_id=$encodedPeer&port=6881&uploaded=0&downloaded=0&left=$left&compact=1&numwant=50"
+        val url = "$trackerUrl${sep}info_hash=$encodedHash&peer_id=$encodedPeer&port=6881&uploaded=0&downloaded=0&left=$left&compact=1&numwant=60"
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "BoltFetch/1.5")
+            .header("User-Agent", "BoltFetch/1.6")
             .build()
         return client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use emptyList()
             val body = resp.body?.bytes() ?: return@use emptyList()
             val dict = BencodeParser.parse(body)?.first as? BencodeParser.BVal.BDict ?: return@use emptyList()
+            val out = mutableListOf<Pair<String, Int>>()
             when (val peersVal = dict.map["peers"]) {
-                is BencodeParser.BVal.BBytes -> BencodeParser.parseCompactPeersV4(peersVal.value)
-                is BencodeParser.BVal.BList -> BencodeParser.parseDictPeers(peersVal.items)
-                else -> emptyList()
+                is BencodeParser.BVal.BBytes -> out.addAll(BencodeParser.parseCompactPeersV4(peersVal.value))
+                is BencodeParser.BVal.BList -> out.addAll(BencodeParser.parseDictPeers(peersVal.items))
+                else -> Unit
             }
+            when (val peers6Val = dict.map["peers6"]) {
+                is BencodeParser.BVal.BBytes -> out.addAll(BencodeParser.parseCompactPeersV6(peers6Val.value))
+                else -> Unit
+            }
+            out
         }
     }
 
@@ -497,6 +645,7 @@ class CellularTorrentBooster(
             var totalBlocks = 0
             var nextReqOffset = 0
             var inFlightBlocks = 0
+            var consecutiveTimeouts = 0
 
             while (!stopped.get() && bridgeConnected) {
                 // Respect bounded RAM cache
@@ -505,7 +654,7 @@ class CellularTorrentBooster(
                     continue
                 }
 
-                // Pick next piece & pipeline up to 8 blocks when unchoked
+                // Pick next piece & pipeline up to 16 blocks when unchoked
                 if (!peerChoking) {
                     if (currentPiece < 0) {
                         val picked = claimNextPiece(meta, peerHas)
@@ -520,7 +669,7 @@ class CellularTorrentBooster(
                         }
                     }
                     val buf = pieceBuf
-                    while (currentPiece >= 0 && buf != null && inFlightBlocks < 8 && nextReqOffset < buf.size) {
+                    while (currentPiece >= 0 && buf != null && inFlightBlocks < 16 && nextReqOffset < buf.size) {
                         val reqLen = minOf(BLOCK_SIZE, buf.size - nextReqOffset)
                         sendRequest(output, currentPiece, nextReqOffset, reqLen)
                         nextReqOffset += reqLen
@@ -530,9 +679,12 @@ class CellularTorrentBooster(
                 }
 
                 val msgLen = try {
-                    input.readInt()
+                    val v = input.readInt()
+                    consecutiveTimeouts = 0
+                    v
                 } catch (_: java.net.SocketTimeoutException) {
-                    if (peerChoking) return
+                    consecutiveTimeouts++
+                    if (peerChoking || consecutiveTimeouts >= 2 || currentPiece < 0) return
                     continue
                 }
                 if (msgLen == 0) continue

@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import java.io.BufferedOutputStream
 import java.io.File
@@ -748,7 +750,7 @@ class ChunkedDownloadEngine(
             //   - Single radio on YouTube: up to 12 total workers (8-10 video + 2-4 audio)
             //   - Dual radio on YouTube:   up to 24 total workers split across Wi-Fi + Mobile Data
             //   - Non-YouTube CDNs:        full requested chunk count up to 32
-            val isYtCdn = isThrottledCdnUrl(primaryPart.url)
+            val isYtCdn = isThrottledCdnUrl(primaryPart.url) || YouTubeInnerTubeResolver.extractVideoId(entity.url) != null
             val hasSeparateAudio = audioPart != null && audioTemp != null && audioProbe != null
             val maxTotalWorkers = when {
                 isYtCdn && clients.size >= 2 -> entity.chunkCount.coerceIn(4, 24)
@@ -770,20 +772,86 @@ class ChunkedDownloadEngine(
                 2L * 1024L * 1024L
             } else 0L
 
-            // Background Mobile-Data URL resolver via LocalCellularProxy:
-            // For IP-locked CDNs (YouTube googlevideo.com `&ip=...`, Instagram, TikTok, etc.),
-            // resolving the stream URLs through Cellular's public IP eliminates HTTP 403 on the
-            // secondary lane and unlocks TRUE 100% dual Wi-Fi + Mobile Data speed!
+            // Background Mobile-Data URL resolver:
+            //   1. Non-YouTube URLs with `ip=`: probe directly on secondary first (zero proxy if 200/206).
+            //   2. YouTube: call InnerTube `/youtubei/v1/player` directly over Cellular OkHttp (~300ms,
+            //      zero Python subprocess, zero loopback proxy) to get Mobile-Data-signed googlevideo URLs.
+            //   3. Fallback: LocalCellularProxy + yt-dlp (for ciphered YouTube or other IP-locked CDNs).
             val secondaryVideoRef = AtomicReference<ResolvedStreamPart?>(null)
             val secondaryAudioRef = AtomicReference<ResolvedStreamPart?>(null)
             val isIpBound = primaryPart.url.contains("ip=", ignoreCase = true) || isYtCdn
-            val cellNetForProxy = if (dualAllowed && clients.size >= 2) networkManager.getCellularNetwork() else null
+            val secondaryResolveMutex = Mutex()
+            val secondaryResolveAttempted = AtomicBoolean(false)
 
-            coroutineScope {
-                val cellResolveJob = if (cellNetForProxy != null && isIpBound) {
-                    launch(Dispatchers.IO) {
+            suspend fun resolveSecondaryStreams(secBound: BoundClient) {
+                if (!dualAllowed || !isIpBound) return
+                secondaryResolveMutex.withLock {
+                    if (secondaryResolveAttempted.get()) return
+                    secondaryResolveAttempted.set(true)
+                    val secClient = secBound.client
+                    val cellNet = if (secBound.lane == NetworkLane.CELLULAR) networkManager.getCellularNetwork() else null
+
+                    if (!isYtCdn) {
+                        val directV = probeDirectPart(secClient, primaryPart)
+                        if (directV != null) {
+                            secondaryVideoRef.set(primaryPart)
+                            if (audioPart != null && probeDirectPart(secClient, audioPart) != null) {
+                                secondaryAudioRef.set(audioPart)
+                            }
+                            return
+                        }
+                    }
+
+                    if (isYtCdn) {
+                        val wantedIds = setOfNotNull(
+                            primaryPart.formatId.ifBlank { null },
+                            audioPart?.formatId?.ifBlank { null },
+                        )
                         runCatching {
-                            LocalCellularProxy(cellNetForProxy).use { proxy ->
+                            val ytResolved = YouTubeInnerTubeResolver.resolveFormatsOverCellular(
+                                cellClient = secClient,
+                                rawUrl = entity.url,
+                                targetFormatIds = wantedIds,
+                            )
+                            val cVideo = primaryPart.formatId.takeIf { it.isNotBlank() }?.let { ytResolved[it] }
+                            if (cVideo != null) {
+                                val vProbe = probeDirectPart(secClient, cVideo)
+                                val vSizeMatch = vProbe != null && (
+                                    primaryTotal <= 0L ||
+                                        vProbe.totalBytes == primaryTotal ||
+                                        (vProbe.totalBytes <= 0L && cVideo.sizeBytes == primaryTotal)
+                                    )
+                                if (vSizeMatch) {
+                                    secondaryVideoRef.set(cVideo)
+                                    android.util.Log.i("BoltFetch", "InnerTube resolved Cellular YouTube video itag=${cVideo.formatId}")
+                                }
+                            }
+                            val aId = audioPart?.formatId?.takeIf { it.isNotBlank() }
+                            val cAudio = if (audioPart != null && aId != null) ytResolved[aId] else null
+                            if (audioPart != null && cAudio != null) {
+                                val aProbe = probeDirectPart(secClient, cAudio)
+                                val aSizeMatch = aProbe != null && (
+                                    audioTotal <= 0L ||
+                                        aProbe.totalBytes == audioTotal ||
+                                        (aProbe.totalBytes <= 0L && cAudio.sizeBytes == audioTotal)
+                                    )
+                                if (aSizeMatch) {
+                                    secondaryAudioRef.set(cAudio)
+                                    android.util.Log.i("BoltFetch", "InnerTube resolved Cellular YouTube audio itag=${cAudio.formatId}")
+                                }
+                            }
+                        }.onFailure { err ->
+                            android.util.Log.w("BoltFetch", "InnerTube cellular resolve failed: ${err.message}")
+                        }
+                    }
+
+                    val needVideo = secondaryVideoRef.get() == null
+                    val needAudio = audioPart != null && secondaryAudioRef.get() == null
+                    if (!needVideo && !needAudio) return
+
+                    if (cellNet != null) {
+                        runCatching {
+                            LocalCellularProxy(cellNet).use { proxy ->
                                 val cellRes = youtubeDLEngine.extractDirectStreams(
                                     rawUrl = entity.url,
                                     formatSelector = entity.formatSelector,
@@ -792,23 +860,34 @@ class ChunkedDownloadEngine(
                                     preferredVideoFormatId = primaryPart.formatId.ifBlank { null },
                                     preferredAudioFormatId = audioPart?.formatId?.ifBlank { null },
                                 ).getOrNull()
-                                val cellClient = networkManager.getCellularClient()
-                                if (cellRes != null && !cellRes.videoOrPrimary.isHls && cellClient != null) {
-                                    val cVideo = cellRes.videoOrPrimary
-                                    val vFormatMatch = primaryPart.formatId.isBlank() || cVideo.formatId == primaryPart.formatId
-                                    val vProbe = if (vFormatMatch) probeDirectPart(cellClient, cVideo) else null
-                                    val vSizeMatch = vProbe != null && (primaryTotal <= 0L || vProbe.totalBytes == primaryTotal)
-                                    if (vSizeMatch) {
-                                        secondaryVideoRef.set(cVideo)
-                                        android.util.Log.i("BoltFetch", "Verified Cellular-signed video URL (exact format & size match)")
+                                if (cellRes != null && !cellRes.videoOrPrimary.isHls) {
+                                    if (needVideo) {
+                                        val cVideo = cellRes.videoOrPrimary
+                                        val vFormatMatch = primaryPart.formatId.isBlank() || cVideo.formatId == primaryPart.formatId
+                                        val vProbe = if (vFormatMatch) probeDirectPart(secClient, cVideo) else null
+                                        val vSizeMatch = vProbe != null && (
+                                            primaryTotal <= 0L ||
+                                                vProbe.totalBytes == primaryTotal ||
+                                                (vProbe.totalBytes <= 0L && cVideo.sizeBytes == primaryTotal)
+                                            )
+                                        if (vSizeMatch) {
+                                            secondaryVideoRef.set(cVideo)
+                                            android.util.Log.i("BoltFetch", "Verified Cellular-signed video URL via proxy (exact format & size match)")
+                                        }
                                     }
-                                    val cAudio = cellRes.separateAudio
-                                    if (audioPart != null && cAudio != null) {
-                                        val aFormatMatch = audioPart.formatId.isBlank() || cAudio.formatId == audioPart.formatId
-                                        val aProbe = if (aFormatMatch) probeDirectPart(cellClient, cAudio) else null
-                                        val aSizeMatch = aProbe != null && (audioTotal <= 0L || aProbe.totalBytes == audioTotal)
-                                        if (aSizeMatch) {
-                                            secondaryAudioRef.set(cAudio)
+                                    if (needAudio) {
+                                        val cAudio = cellRes.separateAudio
+                                        if (audioPart != null && cAudio != null) {
+                                            val aFormatMatch = audioPart.formatId.isBlank() || cAudio.formatId == audioPart.formatId
+                                            val aProbe = if (aFormatMatch) probeDirectPart(secClient, cAudio) else null
+                                            val aSizeMatch = aProbe != null && (
+                                                audioTotal <= 0L ||
+                                                    aProbe.totalBytes == audioTotal ||
+                                                    (aProbe.totalBytes <= 0L && cAudio.sizeBytes == audioTotal)
+                                                )
+                                            if (aSizeMatch) {
+                                                secondaryAudioRef.set(cAudio)
+                                            }
                                         }
                                     }
                                 }
@@ -816,6 +895,28 @@ class ChunkedDownloadEngine(
                         }.onFailure { err ->
                             android.util.Log.w("BoltFetch", "Cellular proxy URL resolve skipped: ${err.message}")
                         }
+                    }
+
+                    // Final direct check in case carrier shares egress IP or URL wasn't strictly IP-locked.
+                    if (isYtCdn && secondaryVideoRef.get() == null) {
+                        if (probeDirectPart(secClient, primaryPart) != null) {
+                            secondaryVideoRef.set(primaryPart)
+                        }
+                    }
+                    if (isYtCdn && audioPart != null && secondaryAudioRef.get() == null) {
+                        if (probeDirectPart(secClient, audioPart) != null) {
+                            secondaryAudioRef.set(audioPart)
+                        }
+                    }
+                }
+            }
+
+            val secondaryBound = if (dualAllowed && clients.size >= 2) clients[1] else null
+
+            coroutineScope {
+                val cellResolveJob = if (secondaryBound != null && isIpBound) {
+                    launch(Dispatchers.IO) {
+                        resolveSecondaryStreams(secondaryBound)
                     }
                 } else null
 
@@ -856,6 +957,8 @@ class ChunkedDownloadEngine(
                         workerLimit = videoWorkerBudget,
                         secondarySourceRef = secondaryVideoRef,
                         secondaryResolveJob = cellResolveJob,
+                        waitForSecondaryBeforeFirstRequest = isYtCdn,
+                        secondaryLazyResolver = if (isIpBound) { bound -> resolveSecondaryStreams(bound) } else null,
                     )
                 }
 
@@ -896,6 +999,8 @@ class ChunkedDownloadEngine(
                                 workerLimit = audioWorkerBudget,
                                 secondarySourceRef = secondaryAudioRef,
                                 secondaryResolveJob = cellResolveJob,
+                                waitForSecondaryBeforeFirstRequest = isYtCdn,
+                                secondaryLazyResolver = if (isIpBound) { bound -> resolveSecondaryStreams(bound) } else null,
                             )
                         } else {
                             // Unknown-size / non-range fallback with bounded 1 MB Range windows when supported
@@ -1294,6 +1399,8 @@ class ChunkedDownloadEngine(
         workerLimit: Int = entity.chunkCount,
         secondarySourceRef: AtomicReference<ResolvedStreamPart?>? = null,
         secondaryResolveJob: Job? = null,
+        waitForSecondaryBeforeFirstRequest: Boolean = false,
+        secondaryLazyResolver: (suspend (BoundClient) -> Unit)? = null,
     ) {
         val isSingleChunkMode = !entity.supportsRanges || chunks.size == 1
         val minStealBytes = 256L * 1024L
@@ -1421,8 +1528,21 @@ class ChunkedDownloadEngine(
                     var failedSecondaryOnThisWorker = false
                     var waitedForSecondaryUrl = false
                     while (isActive) {
-                        val effectiveBound = if (failedSecondaryOnThisWorker && allowSecondary403Fallback) clients.first() else bound
-                        val isSecondaryLane = effectiveBound != clients.first()
+                        var effectiveBound = if (failedSecondaryOnThisWorker && allowSecondary403Fallback) clients.first() else bound
+                        var isSecondaryLane = effectiveBound != clients.first()
+                        if (isSecondaryLane && waitForSecondaryBeforeFirstRequest && !waitedForSecondaryUrl) {
+                            waitedForSecondaryUrl = true
+                            if (secondaryResolveJob != null && secondaryResolveJob.isActive) {
+                                secondaryResolveJob.join()
+                            }
+                            if (secondarySourceRef != null && secondarySourceRef.get() == null) {
+                                // Cellular URL could not be resolved for this IP-locked stream;
+                                // shift cleanly to primary lane instead of spamming HTTP 403s.
+                                failedSecondaryOnThisWorker = true
+                                effectiveBound = clients.first()
+                                isSecondaryLane = false
+                            }
+                        }
                         val secOverride = if (isSecondaryLane) secondarySourceRef?.get() else null
                         val task = takeNextOrSteal(effectiveBound.lane) ?: break
                         try {
@@ -1485,6 +1605,12 @@ class ChunkedDownloadEngine(
                                 pendingQueue.isNotEmpty() || activeTasks.any { !it.done }
                             }
                             if (hasRemainingWork) {
+                                if (secondaryLazyResolver != null && secondarySourceRef != null && secondarySourceRef.get() == null) {
+                                    secondaryLazyResolver(secondary)
+                                }
+                                if (waitForSecondaryBeforeFirstRequest && secondarySourceRef != null && secondarySourceRef.get() == null) {
+                                    break
+                                }
                                 val extraCount = (effectiveLimit / 2).coerceIn(2, 16)
                                 repeat(extraCount) {
                                     extraWorkerJobs.add(

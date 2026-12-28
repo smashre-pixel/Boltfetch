@@ -8,12 +8,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.net.ServerSocket
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -44,8 +49,14 @@ class TorrentEngine(private val context: Context) {
     @Volatile private var initialized = false
     private val processes = ConcurrentHashMap<Long, Process>()
     private val activeBoosters = ConcurrentHashMap<Long, CellularTorrentBooster>()
+    private val activeRpcEndpoints = ConcurrentHashMap<Long, Pair<Int, String>>()
     private val torrentRoot = File(context.filesDir, "bf_torrents").apply { if (!exists()) mkdirs() }
     private val aria2StateDir = File(context.filesDir, "bf_aria2_state").apply { if (!exists()) mkdirs() }
+    private val localRpcClient = OkHttpClient.Builder()
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .build()
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -72,9 +83,61 @@ class TorrentEngine(private val context: Context) {
     )
     private val defaultTrackers = defaultTrackerList.joinToString(",")
 
-    private fun pickFreePort(): Int = runCatching {
-        ServerSocket(0).use { it.localPort }
-    }.getOrDefault(6881)
+    private fun pickFreePort(exclude: Int = -1): Int {
+        repeat(5) {
+            val p = runCatching { ServerSocket(0).use { it.localPort } }.getOrDefault(6881)
+            if (p != exclude && p > 1024) return p
+        }
+        return if (exclude == 6881) 6882 else 6881
+    }
+
+    private fun generateRpcSecret(): String {
+        val bytes = ByteArray(12)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun shutdownAria2Rpc(rpcPort: Int, rpcSecret: String, force: Boolean = false) {
+        runCatching {
+            val method = if (force) "aria2.forceShutdown" else "aria2.shutdown"
+            val body = JSONObject().apply {
+                put("jsonrpc", "2.0")
+                put("id", "bf_stop")
+                put("method", method)
+                put("params", JSONArray().apply { put("token:$rpcSecret") })
+            }.toString().toRequestBody(jsonType)
+            val req = Request.Builder()
+                .url("http://127.0.0.1:$rpcPort/jsonrpc")
+                .post(body)
+                .build()
+            localRpcClient.newCall(req).execute().use { /* ignore */ }
+        }
+    }
+
+    private fun isAria2FinishedAllDownloads(rpcPort: Int, rpcSecret: String): Boolean = runCatching {
+        fun call(method: String, extra: JSONArray = JSONArray()): JSONObject? {
+            val params = JSONArray().apply {
+                put("token:$rpcSecret")
+                for (i in 0 until extra.length()) put(extra.get(i))
+            }
+            val body = JSONObject().apply {
+                put("jsonrpc", "2.0")
+                put("id", "bf_chk")
+                put("method", method)
+                put("params", params)
+            }.toString().toRequestBody(jsonType)
+            val req = Request.Builder().url("http://127.0.0.1:$rpcPort/jsonrpc").post(body).build()
+            return localRpcClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.string()?.let { JSONObject(it) }
+            }
+        }
+        val active = call("aria2.tellActive")?.optJSONArray("result")
+        val waiting = call("aria2.tellWaiting", JSONArray().apply { put(0); put(5) })?.optJSONArray("result")
+        if (active == null || waiting == null) return@runCatching false
+        if (active.length() > 0 || waiting.length() > 0) return@runCatching false
+        val stopped = call("aria2.tellStopped", JSONArray().apply { put(0); put(10) })?.optJSONArray("result")
+        stopped != null && stopped.length() > 0
+    }.getOrDefault(false)
 
     suspend fun ensureInitialized(): Boolean = withContext(Dispatchers.IO) {
         if (initialized) return@withContext true
@@ -172,6 +235,8 @@ class TorrentEngine(private val context: Context) {
         }
 
         val btPort = pickFreePort()
+        val rpcPort = pickFreePort(exclude = btPort)
+        val rpcSecret = generateRpcSecret()
         val initialTorrentFile = File(taskDir, "source.torrent").takeIf {
             effectiveTarget == it.absolutePath && it.exists()
         }
@@ -186,6 +251,11 @@ class TorrentEngine(private val context: Context) {
                 // Disable async-dns so aria2c uses Android Bionic's system DNS resolver.
                 "--async-dns=false",
                 "--listen-port=$btPort",
+                "--enable-rpc=true",
+                "--rpc-listen-port=$rpcPort",
+                "--rpc-listen-all=false",
+                "--rpc-secret=$rpcSecret",
+                "--rpc-allow-origin-all=false",
                 "--bt-save-metadata=true",
                 "--peer-id-prefix=-AR1360-",
                 "--enable-dht=true",
@@ -234,11 +304,14 @@ class TorrentEngine(private val context: Context) {
 
             val process = pb.start()
             processes[taskId] = process
+            activeRpcEndpoints[taskId] = rpcPort to rpcSecret
 
             // Launch real pure-Kotlin Cellular BitTorrent peer & web-seed booster when Dual Network is enabled
             if (dualEnabled) {
                 booster = CellularTorrentBooster(
                     btPort = btPort,
+                    rpcPort = rpcPort,
+                    rpcSecret = rpcSecret,
                     taskDir = taskDir,
                     initialTorrentFile = initialTorrentFile,
                     magnetOrUrl = target,
@@ -246,12 +319,15 @@ class TorrentEngine(private val context: Context) {
                     cellularNetworkProvider = cellularNetworkProvider,
                     cellularClientProvider = cellularClientProvider,
                     onCellularBytes = onCellularBytes,
+                    onShutdownRequested = { shutdownAria2Rpc(rpcPort, rpcSecret, force = false) },
                 )
                 activeBoosters[taskId] = booster
                 boosterJob = booster.start(CoroutineScope(kotlinx.coroutines.currentCoroutineContext()))
             }
 
             val lastLines = ArrayDeque<String>(24)
+            val rpcWatchShutdownSent = java.util.concurrent.atomic.AtomicBoolean(false)
+            val rpcPollerRunning = java.util.concurrent.atomic.AtomicBoolean(false)
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
@@ -261,12 +337,36 @@ class TorrentEngine(private val context: Context) {
                         if (lastLines.size >= 24) lastLines.removeFirst()
                         lastLines.addLast(trimmed)
                         parseAria2Progress(trimmed)?.let(onProgress)
+                        // With --enable-rpc=true, aria2c stays alive after download finishes unless shut down via RPC.
+                        // Never shut down on magnet [METADATA] completion — verify via RPC that active/waiting queues are empty!
+                        val lineLooksComplete = (
+                            trimmed.contains("download complete", ignoreCase = true) ||
+                                trimmed.contains("download completed", ignoreCase = true)
+                            ) &&
+                            !trimmed.contains("[METADATA]", ignoreCase = true) &&
+                            !trimmed.contains("metadata", ignoreCase = true) &&
+                            !trimmed.contains(".torrent", ignoreCase = true)
+                        if (lineLooksComplete && !rpcWatchShutdownSent.get() && rpcPollerRunning.compareAndSet(false, true)) {
+                            Thread {
+                                try {
+                                    Thread.sleep(1500L)
+                                    if (processes.containsKey(taskId) && isAria2FinishedAllDownloads(rpcPort, rpcSecret)) {
+                                        if (rpcWatchShutdownSent.compareAndSet(false, true)) {
+                                            shutdownAria2Rpc(rpcPort, rpcSecret, force = false)
+                                        }
+                                    }
+                                } finally {
+                                    rpcPollerRunning.set(false)
+                                }
+                            }.start()
+                        }
                     }
                 }
             }
 
             val exitCode = process.waitFor()
             processes.remove(taskId)
+            activeRpcEndpoints.remove(taskId)
             activeBoosters.remove(taskId)?.close()
             boosterJob?.cancel()
 
@@ -315,6 +415,7 @@ class TorrentEngine(private val context: Context) {
             processes.remove(taskId)
             Result.failure(IllegalStateException(e.message ?: "Torrent download error"))
         } finally {
+            activeRpcEndpoints.remove(taskId)
             activeBoosters.remove(taskId)?.close()
             boosterJob?.cancel()
             booster?.close()
@@ -323,6 +424,9 @@ class TorrentEngine(private val context: Context) {
 
     fun cancel(taskId: Long) {
         activeBoosters.remove(taskId)?.close()
+        activeRpcEndpoints.remove(taskId)?.let { (rpcPort, rpcSecret) ->
+            Thread { shutdownAria2Rpc(rpcPort, rpcSecret, force = true) }.start()
+        }
         processes.remove(taskId)?.let { proc ->
             runCatching {
                 proc.destroy()

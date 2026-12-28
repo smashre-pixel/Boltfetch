@@ -238,6 +238,21 @@ internal object BencodeParser {
         return out
     }
 
+    fun parseCompactPeersV6(bytes: ByteArray): List<Pair<String, Int>> {
+        val out = mutableListOf<Pair<String, Int>>()
+        var i = 0
+        while (i + 18 <= bytes.size) {
+            val addrBytes = bytes.copyOfRange(i, i + 16)
+            val port = ((bytes[i + 16].toInt() and 0xFF) shl 8) or (bytes[i + 17].toInt() and 0xFF)
+            val ip = runCatching { java.net.InetAddress.getByAddress(addrBytes).hostAddress }.getOrNull()
+            if (!ip.isNullOrBlank() && port in 1..65535 && !ip.startsWith("::1") && ip != "::") {
+                out.add(ip to port)
+            }
+            i += 18
+        }
+        return out
+    }
+
     fun parseDictPeers(items: List<BVal>): List<Pair<String, Int>> {
         val out = mutableListOf<Pair<String, Int>>()
         for (item in items) {
