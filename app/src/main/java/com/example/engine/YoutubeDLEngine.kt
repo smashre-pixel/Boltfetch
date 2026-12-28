@@ -119,25 +119,113 @@ class YoutubeDLEngine(private val context: Context) {
         }
     }
 
+    private val enginePrefs = context.getSharedPreferences("boltfetch_engine", Context.MODE_PRIVATE)
+    private val updateHttp = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    internal fun parseReleaseVersionFromUrl(finalUrl: String): String? {
+        return Regex("""/releases/download/([^/]+)/yt-dlp""", RegexOption.IGNORE_CASE)
+            .find(finalUrl)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+    }
+
+    internal fun isValidYtdlpZipapp(header: ByteArray, sizeBytes: Long): Boolean {
+        if (sizeBytes < 500_000L || header.size < 4) return false
+        val isShebang = header[0] == '#'.code.toByte() && header[1] == '!'.code.toByte()
+        val isZip = header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte() &&
+            header[2] == 3.toByte() && header[3] == 4.toByte()
+        return isShebang || isZip
+    }
+
+    private fun directUpdateYtdlp(useNightly: Boolean = false): Result<String> {
+        val downloadUrl = if (useNightly) {
+            "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp"
+        } else {
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+        }
+        val ytdlpDir = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp").apply { mkdirs() }
+        val ytdlpBin = File(ytdlpDir, "yt-dlp")
+        val tmpFile = File(context.cacheDir, "yt-dlp-update-${System.currentTimeMillis()}.tmp")
+
+        return try {
+            val req = Request.Builder()
+                .url(downloadUrl)
+                .header("User-Agent", "BoltFetch/1.9 (Android)")
+                .header("Accept", "application/octet-stream,*/*")
+                .build()
+            val (finalUrl, written) = updateHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("GitHub download failed (HTTP ${resp.code})")
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty update response")
+                var total = 0L
+                tmpFile.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        val buf = ByteArray(32 * 1024)
+                        var n: Int
+                        while (input.read(buf).also { n = it } != -1) {
+                            out.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                }
+                resp.request.url.toString() to total
+            }
+            val header = tmpFile.inputStream().use { inp ->
+                val b = ByteArray(4)
+                val r = inp.read(b)
+                if (r > 0) b.copyOf(r) else ByteArray(0)
+            }
+            if (!isValidYtdlpZipapp(header, written)) {
+                throw IllegalStateException("Downloaded yt-dlp binary was incomplete or invalid ($written bytes)")
+            }
+            ytdlpBin.parentFile?.mkdirs()
+            tmpFile.copyTo(ytdlpBin, overwrite = true)
+            ytdlpBin.setReadable(true, false)
+            ytdlpBin.setExecutable(true, false)
+            runCatching { YoutubeDL.getInstance().init_ytdlp(context, ytdlpDir) }
+            val tag = parseReleaseVersionFromUrl(finalUrl) ?: "latest"
+            enginePrefs.edit().putString("ytdlp_version", tag).apply()
+            Result.success("Updated yt-dlp successfully ($tag)")
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.message ?: "Direct yt-dlp update failed"))
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
     suspend fun updateEngine(useNightly: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) {
             return@withContext Result.failure(IllegalStateException("Extractor engine could not initialize on this device."))
         }
-        runCatching {
+        // Try direct GitHub zipapp download first (bypasses api.github.com anonymous rate limits &
+        // the broken "failed to update youtube-dl" path in youtubedl-android 0.18.1).
+        val directRes = directUpdateYtdlp(useNightly)
+        if (directRes.isSuccess) return@withContext directRes
+
+        // Fallback to built-in updater in case direct download is blocked by a proxy/network.
+        val builtinRes = runCatching {
             val channel = if (useNightly) YoutubeDL.UpdateChannel.NIGHTLY else YoutubeDL.UpdateChannel.STABLE
             val status = YoutubeDL.getInstance().updateYoutubeDL(context, channel)
             val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull().orEmpty()
+            if (version.isNotBlank()) enginePrefs.edit().putString("ytdlp_version", version).apply()
             when (status) {
                 YoutubeDL.UpdateStatus.DONE -> "Updated yt-dlp successfully${if (version.isNotBlank()) " ($version)" else ""}"
                 YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp is already up to date${if (version.isNotBlank()) " ($version)" else ""}"
                 else -> "Update check completed."
             }
         }
+        if (builtinRes.isSuccess) builtinRes else directRes
     }
 
     suspend fun getVersion(): String = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) return@withContext "Initializing..."
-        runCatching { YoutubeDL.getInstance().version(context) ?: "Bundled" }.getOrDefault("Bundled")
+        val saved = enginePrefs.getString("ytdlp_version", null)?.takeIf { it.isNotBlank() }
+        val libVer = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull()?.takeIf { it.isNotBlank() }
+        libVer ?: saved ?: "Bundled"
     }
 
     suspend fun inspect(rawUrl: String): Result<InspectedLink> = withContext(Dispatchers.IO) {
@@ -202,7 +290,7 @@ class YoutubeDLEngine(private val context: Context) {
             errText.contains("Unable to resolve host", ignoreCase = true)
         if (!attemptedAutoUpdate && !isNonExtractorFailure) {
             attemptedAutoUpdate = true
-            runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE) }
+            updateEngine(useNightly = false)
             try {
                 val request = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
@@ -441,14 +529,15 @@ class YoutubeDLEngine(private val context: Context) {
 
         for ((idx, strategy) in strategies.withIndex()) {
             if (strategy.updateChannel != null) {
-                val shouldRun = if (strategy.updateChannel == YoutubeDL.UpdateChannel.NIGHTLY) {
+                val useNightly = strategy.updateChannel == YoutubeDL.UpdateChannel.NIGHTLY
+                val shouldRun = if (useNightly) {
                     !attemptedNightlyUpdate.also { attemptedNightlyUpdate = true }
                 } else {
                     !attemptedAutoUpdate.also { attemptedAutoUpdate = true }
                 }
                 if (shouldRun) {
                     onProgress(YtdlpProgress(0f, 0L, -1L, -1L, "Updating yt-dlp extractor..."))
-                    runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, strategy.updateChannel) }
+                    updateEngine(useNightly = useNightly)
                 }
             }
 
@@ -578,11 +667,11 @@ class YoutubeDLEngine(private val context: Context) {
 
     private fun buildInspectStrategies(url: String): List<InspectStrategy> = when {
         Formatters.isYouTubeUrl(url) -> listOf(
+            InspectStrategy(url, extractorArgs = "youtube:player_client=tv_downgraded,tv"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=web_embedded,ios"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=mweb,web_safari"),
             InspectStrategy(url, extractorArgs = "youtube:player_client=android_vr"),
             InspectStrategy(url, extractorArgs = "youtube:player_client=android"),
-            InspectStrategy(url, extractorArgs = "youtube:player_client=ios"),
-            InspectStrategy(url, extractorArgs = "youtube:player_client=mweb"),
-            InspectStrategy(url, extractorArgs = "youtube:player_client=web_safari"),
             InspectStrategy(url),
         )
         Formatters.isFacebookUrl(url) -> listOf(
@@ -621,12 +710,12 @@ class YoutubeDLEngine(private val context: Context) {
         }
         return when {
             Formatters.isYouTubeUrl(url) -> listOf(
-                DownloadStrategy(url, ytPreferredSelector, false, safeFragments, extractorArgs = "youtube:player_client=android_vr"),
-                DownloadStrategy(url, ytPreferredSelector, false, 2, extractorArgs = "youtube:player_client=android"),
-                DownloadStrategy(url, ytPreferredSelector, true, 1, extractorArgs = "youtube:player_client=ios"),
-                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=mweb"),
-                DownloadStrategy(url, "bv*+ba/b", true, 1, extractorArgs = "youtube:player_client=web_safari", updateChannel = YoutubeDL.UpdateChannel.STABLE),
-                DownloadStrategy(url, "bv*+ba/b", true, 1, forceIpv4 = true, updateChannel = YoutubeDL.UpdateChannel.NIGHTLY),
+                DownloadStrategy(url, ytPreferredSelector, false, safeFragments, extractorArgs = "youtube:player_client=tv_downgraded,tv"),
+                DownloadStrategy(url, ytPreferredSelector, false, 2, extractorArgs = "youtube:player_client=web_embedded,ios"),
+                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=mweb,web_safari", updateChannel = YoutubeDL.UpdateChannel.STABLE),
+                DownloadStrategy(url, ytPreferredSelector, true, 1, extractorArgs = "youtube:player_client=android_vr"),
+                DownloadStrategy(url, "bv*+ba/b", true, 1, extractorArgs = "youtube:player_client=android"),
+                DownloadStrategy(url, "18/b[ext=mp4]/bv*+ba/b", true, 1, forceIpv4 = true, updateChannel = YoutubeDL.UpdateChannel.NIGHTLY),
             )
             Formatters.isFacebookUrl(url) -> listOf(
                 DownloadStrategy(url, if (isAudioTarget) "bestaudio/best" else "best[ext=mp4]/bestvideo+bestaudio/best", false, safeFragments, userAgent = DESKTOP_UA, referer = "https://www.facebook.com/"),

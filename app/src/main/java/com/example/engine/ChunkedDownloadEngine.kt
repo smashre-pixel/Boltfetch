@@ -599,9 +599,19 @@ class ChunkedDownloadEngine(
             false
         }
 
+        fun probeStreamPair(client: okhttp3.OkHttpClient, s: ResolvedMediaStreams): Boolean {
+            val vOk = probeDirectPart(client, s.videoOrPrimary) != null
+            if (!vOk) return false
+            val aPart = s.separateAudio ?: return true
+            return probeDirectPart(client, aPart) != null
+        }
+
         // Phase 1A (YouTube fast path): query InnerTube directly over the primary radio (~300ms,
         // matching User-Agent, unencrypted direct googlevideo.com URLs, zero Python spawn).
+        // Each candidate is verified with a real mid-stream byte-range probe so PO-token HTTP 403
+        // clients are skipped automatically instead of dying at 7%!
         var innerTubeFallback: ResolvedMediaStreams? = null
+        var innerTubeMuxedFallback: ResolvedMediaStreams? = null
         if (isYtUrl && clients.isNotEmpty()) {
             val primaryYt = withContext(Dispatchers.IO) {
                 YouTubeInnerTubeResolver.resolveBestStreams(
@@ -610,15 +620,27 @@ class ChunkedDownloadEngine(
                     maxHeight = requestedMaxHeight,
                     isAudioTarget = isAudioTarget,
                     outputFormat = outFormat,
+                    verifyStream = { s -> probeStreamPair(clients.first().client, s) },
                 )
             }
             if (primaryYt != null) {
                 innerTubeFallback = primaryYt
-                // Try direct dual-network download immediately for audio, unspecified height, or when
-                // InnerTube returns a direct stream pair (avoids slow yt-dlp delays/format errors).
                 if (isAudioTarget || requestedMaxHeight == null || requestedMaxHeight <= 1080) {
                     if (tryDualStart(primaryYt)) return
                     innerTubeFallback = null
+                }
+            } else if (!isAudioTarget) {
+                // Adaptive streams hit HTTP 403 — check muxed progressive MP4 (often exempt from PO token)
+                innerTubeMuxedFallback = withContext(Dispatchers.IO) {
+                    YouTubeInnerTubeResolver.resolveBestStreams(
+                        client = clients.first().client,
+                        rawUrl = entity.url,
+                        maxHeight = requestedMaxHeight,
+                        isAudioTarget = false,
+                        outputFormat = outFormat,
+                        preferMuxedOnly = true,
+                        verifyStream = { s -> probeStreamPair(clients.first().client, s) },
+                    )
                 }
             }
         }
@@ -638,12 +660,13 @@ class ChunkedDownloadEngine(
         }
 
         // Phase 1C: If yt-dlp couldn't probe/deliver a direct dual-network YouTube stream (e.g. 403 or
-        // requested format unavailable), retry with the saved InnerTube direct streams so BOTH
-        // Wi-Fi AND Mobile Data still bond cleanly instead of failing in Phase 2.
+        // requested format unavailable), retry with the verified InnerTube streams (adaptive then muxed)
+        // so BOTH Wi-Fi AND Mobile Data still bond cleanly instead of failing in Phase 2.
         if (innerTubeFallback != null) {
-            android.util.Log.i("BoltFetch", "Using InnerTube fallback streams for dual-network YouTube download")
+            android.util.Log.i("BoltFetch", "Using verified InnerTube fallback streams for dual-network YouTube download")
             if (tryDualStart(innerTubeFallback)) return
-        } else if (isYtUrl && clients.size >= 2) {
+        }
+        if (isYtUrl && clients.size >= 2) {
             val secYt = withContext(Dispatchers.IO) {
                 YouTubeInnerTubeResolver.resolveBestStreams(
                     client = clients[1].client,
@@ -651,6 +674,7 @@ class ChunkedDownloadEngine(
                     maxHeight = requestedMaxHeight,
                     isAudioTarget = isAudioTarget,
                     outputFormat = outFormat,
+                    verifyStream = { s -> probeStreamPair(clients[1].client, s) },
                 )
             }
             if (secYt != null) {
@@ -665,6 +689,10 @@ class ChunkedDownloadEngine(
                 }
                 if (ok) return
             }
+        }
+        if (innerTubeMuxedFallback != null) {
+            android.util.Log.i("BoltFetch", "Using verified muxed progressive InnerTube stream (PO-token safe)")
+            if (tryDualStart(innerTubeMuxedFallback)) return
         }
 
         // Phase 2: Fallback to full yt-dlp subprocess (handles encrypted HLS/DASH, unusual sites, etc.)
@@ -1280,6 +1308,22 @@ class ChunkedDownloadEngine(
                 else -> resp.header("Content-Length")?.toLongOrNull() ?: part.sizeBytes
             }
             val ranges = resp.code == 206 || resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+            // On YouTube googlevideo.com, PO-token enforcement often allows bytes=0-0 (206 OK)
+            // and then drops mid-file ranges with HTTP 403. Run a 1-byte mid-stream check upfront.
+            if (ranges && total > 2L * 1024L * 1024L && part.url.contains("googlevideo.com", ignoreCase = true)) {
+                val checkOffset = minOf(total / 2L, 4L * 1024L * 1024L)
+                val midReq = Request.Builder().url(part.url).apply {
+                    part.headers.forEach { (k, v) ->
+                        if (k.lowercase() !in forbiddenHeaders) header(k, v)
+                    }
+                    header("Range", "bytes=$checkOffset-$checkOffset")
+                    header("Accept-Encoding", "identity")
+                }.build()
+                val midOk = client.newCall(midReq).execute().use { midResp ->
+                    midResp.isSuccessful || midResp.code == 206
+                }
+                if (!midOk) return@use null
+            }
             DirectPartProbe(totalBytes = total, supportsRanges = ranges)
         }
     }.getOrNull()

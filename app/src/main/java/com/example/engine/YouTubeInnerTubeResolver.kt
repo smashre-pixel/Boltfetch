@@ -205,6 +205,8 @@ object YouTubeInnerTubeResolver {
         maxHeight: Int?,
         isAudioTarget: Boolean,
         outputFormat: OutputFormat,
+        preferMuxedOnly: Boolean = false,
+        verifyStream: ((ResolvedMediaStreams) -> Boolean)? = null,
     ): ResolvedMediaStreams? {
         val videoId = extractVideoId(rawUrl) ?: return null
         var bestFallback: ResolvedMediaStreams? = null
@@ -212,9 +214,19 @@ object YouTubeInnerTubeResolver {
 
         for (profile in PROFILES) {
             val response = fetchPlayerResponse(client, videoId, profile) ?: continue
-            val picked = pickBestStreams(response.formats, maxHeight, isAudioTarget, outputFormat, profile.name)
-                ?: continue
-            if (isAudioTarget) return picked
+            val picked = pickBestStreams(
+                formats = response.formats,
+                maxHeight = maxHeight,
+                isAudioTarget = isAudioTarget,
+                outputFormat = outputFormat,
+                clientProfileName = profile.name,
+                preferMuxedOnly = preferMuxedOnly,
+            ) ?: continue
+            if (verifyStream != null && !verifyStream(picked)) {
+                Log.w(TAG, "InnerTube ${profile.name} ${profile.version} failed mid-stream probe (likely PO-token 403), trying next client")
+                continue
+            }
+            if (isAudioTarget || preferMuxedOnly) return picked
 
             val pickedHeight = response.formats
                 .firstOrNull { it.itag.toString() == picked.videoOrPrimary.formatId }
@@ -360,8 +372,27 @@ object YouTubeInnerTubeResolver {
         isAudioTarget: Boolean,
         outputFormat: OutputFormat,
         clientProfileName: String,
+        preferMuxedOnly: Boolean = false,
     ): ResolvedMediaStreams? {
         if (formats.isEmpty()) return null
+
+        if (preferMuxedOnly && !isAudioTarget) {
+            val muxed = formats
+                .filter { it.isMuxed }
+                .sortedWith(
+                    compareByDescending<InnerTubeFormat> { if (maxHeight == null || it.height <= maxHeight) 1 else 0 }
+                        .thenByDescending { it.height }
+                        .thenByDescending { it.isMp4 }
+                )
+                .firstOrNull()
+                ?: return null
+            return ResolvedMediaStreams(
+                videoOrPrimary = muxed.toResolvedPart(),
+                separateAudio = null,
+                finalExtension = muxed.extension,
+                clientProfileName = clientProfileName,
+            )
+        }
 
         if (isAudioTarget) {
             val bestAudio = formats

@@ -339,6 +339,52 @@ class BoltFetchEngineTest {
         assertEquals("140", resAudio!!.videoOrPrimary.formatId)
         assertNull(resAudio.separateAudio)
         assertEquals("mp3", resAudio.finalExtension)
+
+        // Muxed progressive fallback selects muxed MP4 even when higher adaptive streams exist
+        val muxedEntry = YouTubeInnerTubeResolver.InnerTubeFormat(
+            itag = 18,
+            url = "https://rr1.googlevideo.com/videoplayback?itag=18&c=ANDROID_VR",
+            mimeType = "video/mp4",
+            codecs = "avc1.42001E, mp4a.40.2",
+            width = 640,
+            height = 360,
+            fps = 30,
+            bitrate = 600_000L,
+            contentLength = 5_000_000L,
+            isVideo = true,
+            isAudio = true,
+            userAgent = profile.userAgent,
+            clientProfileName = profile.name,
+        )
+        val resMuxed = YouTubeInnerTubeResolver.pickBestStreams(
+            formats = parsed + muxedEntry,
+            maxHeight = 1440,
+            isAudioTarget = false,
+            outputFormat = OutputFormat.MP4,
+            clientProfileName = profile.name,
+            preferMuxedOnly = true,
+        )
+        assertNotNull(resMuxed)
+        assertEquals("18", resMuxed!!.videoOrPrimary.formatId)
+        assertNull(resMuxed.separateAudio)
+        assertEquals("mp4", resMuxed.finalExtension)
+    }
+
+    @Test
+    fun `YoutubeDLEngine parses GitHub release version and validates zipapp headers`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = YoutubeDLEngine(context)
+
+        assertEquals(
+            "2026.12.20",
+            engine.parseReleaseVersionFromUrl("https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.20/yt-dlp"),
+        )
+        assertNull(engine.parseReleaseVersionFromUrl("https://github.com/yt-dlp/yt-dlp/releases/latest"))
+
+        assertTrue(engine.isValidYtdlpZipapp("#!/u".toByteArray(), 3_000_000L))
+        assertTrue(engine.isValidYtdlpZipapp(byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 3, 4), 3_000_000L))
+        assertFalse(engine.isValidYtdlpZipapp("<htm".toByteArray(), 3_000_000L))
+        assertFalse(engine.isValidYtdlpZipapp("#!/u".toByteArray(), 50_000L))
     }
 
     private fun bencodeInt(value: Long): ByteArray = "i${value}e".toByteArray(Charsets.US_ASCII)
