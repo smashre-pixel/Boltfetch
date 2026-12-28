@@ -83,6 +83,20 @@ interface DownloadDao {
     @Query(
         """
         UPDATE chunks
+        SET lastNetworkLane = :lane
+        WHERE downloadId = :downloadId AND chunkIndex >= :fromIndex AND chunkIndex < :toIndex
+        """
+    )
+    suspend fun updateChunkLaneRange(
+        downloadId: Long,
+        fromIndex: Int,
+        toIndex: Int,
+        lane: NetworkLane,
+    )
+
+    @Query(
+        """
+        UPDATE chunks
         SET downloadedBytes = CASE WHEN endByte >= startByte THEN (endByte - startByte + 1) ELSE 1 END,
             status = 'COMPLETED',
             speedBytesPerSec = 0

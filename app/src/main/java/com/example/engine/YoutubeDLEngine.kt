@@ -47,6 +47,7 @@ data class ResolvedStreamPart(
     val extension: String,
     val sizeBytes: Long,
     val isHls: Boolean,
+    val formatId: String = "",
 )
 
 data class ResolvedMediaStreams(
@@ -227,6 +228,9 @@ class YoutubeDLEngine(private val context: Context) {
         rawUrl: String,
         formatSelector: String,
         outputFormat: OutputFormat,
+        proxyUrl: String? = null,
+        preferredVideoFormatId: String? = null,
+        preferredAudioFormatId: String? = null,
     ): Result<ResolvedMediaStreams> = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) {
             return@withContext Result.failure(IllegalStateException("yt-dlp not initialized"))
@@ -237,10 +241,14 @@ class YoutubeDLEngine(private val context: Context) {
             OutputFormat.WAV, OutputFormat.FLAC, OutputFormat.OGG,
         )
 
+        val useCache = proxyUrl.isNullOrBlank()
         // FAST PATH: Reuse VideoInfo just fetched during inspect() — skips a full 5–8s Python spawn!
-        (getCachedVideoInfo(rawUrl) ?: getCachedVideoInfo(url))?.let { cached ->
-            pickBestStreams(url, cached, formatSelector, outputFormat, isAudioTarget)?.let {
-                return@withContext Result.success(it)
+        // Skip cache when resolving via Cellular proxy so we get IP-signed URLs for Mobile Data.
+        if (useCache) {
+            (getCachedVideoInfo(rawUrl) ?: getCachedVideoInfo(url))?.let { cached ->
+                pickBestStreams(url, cached, formatSelector, outputFormat, isAudioTarget, preferredVideoFormatId, preferredAudioFormatId)?.let {
+                    return@withContext Result.success(it)
+                }
             }
         }
 
@@ -255,14 +263,15 @@ class YoutubeDLEngine(private val context: Context) {
                     addOption("--geo-bypass")
                     addOption("--socket-timeout", "8")
                     addOption("--retries", "1")
+                    if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
                     if (strategy.userAgent != null) addOption("--user-agent", strategy.userAgent)
                     if (strategy.referer != null) addOption("--add-header", "Referer:${strategy.referer}")
                     if (strategy.extractorArgs != null) addOption("--extractor-args", strategy.extractorArgs)
                     applyNetscapeCookies(this, strategy.targetUrl)
                 }
                 val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
-                cacheVideoInfo(rawUrl, url, info)
-                val resolved = pickBestStreams(url, info, formatSelector, outputFormat, isAudioTarget)
+                if (useCache) cacheVideoInfo(rawUrl, url, info)
+                val resolved = pickBestStreams(url, info, formatSelector, outputFormat, isAudioTarget, preferredVideoFormatId, preferredAudioFormatId)
                 if (resolved != null) return@withContext Result.success(resolved)
             } catch (_: Exception) {
                 // Try next strategy
@@ -631,6 +640,8 @@ class YoutubeDLEngine(private val context: Context) {
         formatSelector: String,
         outputFormat: OutputFormat,
         isAudioTarget: Boolean,
+        preferredVideoFormatId: String? = null,
+        preferredAudioFormatId: String? = null,
     ): ResolvedMediaStreams? {
         val formats = info.formats.orEmpty().filter { f ->
             val u = f.url.orEmpty()
@@ -680,10 +691,24 @@ class YoutubeDLEngine(private val context: Context) {
                 extension = ext,
                 sizeBytes = maxOf(f.fileSize, f.fileSizeApproximate).takeIf { it > 0L } ?: -1L,
                 isHls = isHls,
+                formatId = f.formatId.orEmpty(),
             )
         }
 
-        // Skip manifest/HLS/DASH fragments and storyboard thumbnails when picking direct byte-range chunkable streams
+        // Exact formatId match mode (used when resolving Cellular-signed URLs for an active Wi-Fi download)
+        if (!preferredVideoFormatId.isNullOrBlank()) {
+            val exactV = formats.firstOrNull { it.formatId == preferredVideoFormatId } ?: return null
+            val exactA = if (!preferredAudioFormatId.isNullOrBlank()) {
+                formats.firstOrNull { it.formatId == preferredAudioFormatId } ?: return null
+            } else null
+            return ResolvedMediaStreams(
+                videoOrPrimary = toPart(exactV),
+                separateAudio = exactA?.let(::toPart),
+                finalExtension = exactV.ext?.takeIf { it.isNotBlank() } ?: "mp4",
+            )
+        }
+
+        // First pass: direct byte-range chunkable HTTP(S) formats (skip manifests & storyboards)
         val directFormats = formats.filter { f ->
             val u = f.url.orEmpty().lowercase(Locale.US)
             val ext = f.ext.orEmpty().lowercase(Locale.US)
@@ -699,84 +724,129 @@ class YoutubeDLEngine(private val context: Context) {
                 !u.contains("manifest.googlevideo.com")
         }
 
-        if (isAudioTarget) {
-            val bestAudio = directFormats
-                .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
-                .sortedWith(compareByDescending<VideoFormat> { it.ext.equals("m4a", true) }.thenByDescending { it.abr })
-                .firstOrNull()
-                ?: directFormats.filter { it.acodec != "none" }.maxByOrNull { maxOf(it.fileSize, it.fileSizeApproximate) }
-                ?: return null
-            val part = toPart(bestAudio)
-            val targetExt = if (outputFormat != OutputFormat.ORIGINAL && outputFormat.extension.isNotBlank()) {
-                outputFormat.extension
-            } else part.extension
-            return ResolvedMediaStreams(videoOrPrimary = part, separateAudio = null, finalExtension = targetExt)
+        // Second pass: HLS (.m3u8) formats for platforms like X/Twitter, Reddit, Twitch, Vimeo
+        // so they flow into BoltFetch's dual-network HLS segment engine instead of single-network yt-dlp!
+        val hlsFormats = formats.filter { f ->
+            val u = f.url.orEmpty().lowercase(Locale.US)
+            val ext = f.ext.orEmpty().lowercase(Locale.US)
+            val isHlsUrl = u.contains(".m3u8") || u.contains("/hls_playlist/")
+            isHlsUrl &&
+                ext != "mhtml" &&
+                !u.contains("storyboard") &&
+                !u.contains("manifest.googlevideo.com")
         }
 
-        // Prefer combined progressive MP4 first (fastest, zero muxing needed, fully resumable on dual networks!)
-        val combined = directFormats
-            .filter { it.vcodec != "none" && it.acodec != "none" && !it.vcodec.isNullOrBlank() && !it.acodec.isNullOrBlank() }
-            .filter { maxHeight == null || it.height <= maxHeight || it.height == 0 }
-            .sortedWith(
-                compareByDescending<VideoFormat> { it.height }
-                    .thenByDescending { it.ext.equals("mp4", true) }
-                    .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
-            )
-            .firstOrNull()
+        fun pickFromPool(pool: List<VideoFormat>, fallbackAudioPool: List<VideoFormat> = pool): ResolvedMediaStreams? {
+            if (pool.isEmpty()) return null
+            if (isAudioTarget) {
+                val bestAudio = pool
+                    .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
+                    .sortedWith(compareByDescending<VideoFormat> { it.ext.equals("m4a", true) }.thenByDescending { it.abr })
+                    .firstOrNull()
+                    ?: pool.filter { it.acodec != "none" }.maxByOrNull { maxOf(it.fileSize, it.fileSizeApproximate) }
+                    ?: return null
+                val part = toPart(bestAudio)
+                val targetExt = if (outputFormat != OutputFormat.ORIGINAL && outputFormat.extension.isNotBlank()) {
+                    outputFormat.extension
+                } else part.extension
+                return ResolvedMediaStreams(videoOrPrimary = part, separateAudio = null, finalExtension = targetExt)
+            }
 
-        val videoOnly = directFormats
-            .filter { it.vcodec != "none" && !it.vcodec.isNullOrBlank() && (it.acodec == "none" || it.acodec.isNullOrBlank()) }
-            .filter { maxHeight == null || it.height <= maxHeight }
-            .sortedWith(
-                compareByDescending<VideoFormat> { it.height }
-                    .thenByDescending { it.ext.equals("mp4", true) }
-                    .thenByDescending { it.vcodec?.startsWith("avc", true) == true }
-                    .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
-            )
-            .firstOrNull()
-
-        // If progressive matches requested resolution, use it directly!
-        if (combined != null && (videoOnly == null || combined.height >= videoOnly.height)) {
-            return ResolvedMediaStreams(
-                videoOrPrimary = toPart(combined),
-                separateAudio = null,
-                finalExtension = when (outputFormat) {
-                    OutputFormat.MKV -> "mkv"
-                    OutputFormat.WEBM -> if (combined.ext.equals("webm", true)) "webm" else combined.ext ?: "mp4"
-                    else -> combined.ext?.takeIf { it.isNotBlank() } ?: "mp4"
-                },
-            )
-        }
-
-        if (videoOnly != null) {
-            val preferM4a = outputFormat != OutputFormat.WEBM
-            val bestAudio = directFormats
-                .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
+            // Prefer combined progressive MP4 first (fastest, zero muxing needed, fully resumable on dual networks!)
+            val combined = pool
+                .filter { it.vcodec != "none" && it.acodec != "none" && !it.vcodec.isNullOrBlank() && !it.acodec.isNullOrBlank() }
+                .filter { maxHeight == null || it.height <= maxHeight || it.height == 0 }
                 .sortedWith(
-                    compareByDescending<VideoFormat> { if (preferM4a) it.ext.equals("m4a", true) else it.ext.equals("webm", true) }
-                        .thenByDescending { it.abr }
+                    compareByDescending<VideoFormat> { it.height }
+                        .thenByDescending { it.ext.equals("mp4", true) }
+                        .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
                 )
                 .firstOrNull()
-            if (bestAudio != null) {
-                val targetExt = when (outputFormat) {
-                    OutputFormat.MKV -> "mkv"
-                    OutputFormat.WEBM -> if (videoOnly.ext.equals("webm", true) && bestAudio.ext.equals("webm", true)) "webm" else "mkv"
-                    else -> "mp4"
-                }
+
+            val videoOnly = pool
+                .filter { it.vcodec != "none" && !it.vcodec.isNullOrBlank() && (it.acodec == "none" || it.acodec.isNullOrBlank()) }
+                .filter { maxHeight == null || it.height <= maxHeight }
+                .sortedWith(
+                    compareByDescending<VideoFormat> { it.height }
+                        .thenByDescending { it.ext.equals("mp4", true) }
+                        .thenByDescending { it.vcodec?.startsWith("avc", true) == true }
+                        .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
+                )
+                .firstOrNull()
+
+            if (combined != null && (videoOnly == null || combined.height >= videoOnly.height)) {
                 return ResolvedMediaStreams(
-                    videoOrPrimary = toPart(videoOnly),
-                    separateAudio = toPart(bestAudio),
-                    finalExtension = targetExt,
+                    videoOrPrimary = toPart(combined),
+                    separateAudio = null,
+                    finalExtension = when (outputFormat) {
+                        OutputFormat.MKV -> "mkv"
+                        OutputFormat.WEBM -> if (combined.ext.equals("webm", true)) "webm" else combined.ext ?: "mp4"
+                        else -> combined.ext?.takeIf { it.isNotBlank() } ?: "mp4"
+                    },
                 )
             }
+
+            if (videoOnly != null) {
+                val preferM4a = outputFormat != OutputFormat.WEBM
+                val bestAudio = (pool + fallbackAudioPool).distinctBy { it.url }
+                    .filter { it.acodec != "none" && (it.vcodec == "none" || it.vcodec.isNullOrBlank()) }
+                    .sortedWith(
+                        compareByDescending<VideoFormat> { if (preferM4a) it.ext.equals("m4a", true) else it.ext.equals("webm", true) }
+                            .thenByDescending { it.abr }
+                    )
+                    .firstOrNull()
+                if (bestAudio != null) {
+                    val targetExt = when (outputFormat) {
+                        OutputFormat.MKV -> "mkv"
+                        OutputFormat.WEBM -> if (videoOnly.ext.equals("webm", true) && bestAudio.ext.equals("webm", true)) "webm" else "mkv"
+                        else -> "mp4"
+                    }
+                    return ResolvedMediaStreams(
+                        videoOrPrimary = toPart(videoOnly),
+                        separateAudio = toPart(bestAudio),
+                        finalExtension = targetExt,
+                    )
+                }
+            }
+
+            if (combined != null) {
+                return ResolvedMediaStreams(
+                    videoOrPrimary = toPart(combined),
+                    separateAudio = null,
+                    finalExtension = combined.ext?.takeIf { it.isNotBlank() } ?: "mp4",
+                )
+            }
+            return null
         }
 
-        if (combined != null) {
-            return ResolvedMediaStreams(
-                videoOrPrimary = toPart(combined),
-                separateAudio = null,
-                finalExtension = combined.ext?.takeIf { it.isNotBlank() } ?: "mp4",
-            )
+        val directPick = pickFromPool(directFormats)
+        val hlsPick = pickFromPool(hlsFormats, directFormats)
+
+        if (directPick != null) {
+            // If direct matched quality or this is YouTube (avoid unnecessary HLS manifests on YT), prefer direct
+            val isYt = Formatters.isYouTubeUrl(pageUrl)
+            if (isYt || hlsPick == null || maxHeight == null) {
+                return directPick
+            }
+            val directHeight = directFormats.firstOrNull { it.url == directPick.videoOrPrimary.url }?.height ?: 0
+            val hlsHeight = hlsFormats.firstOrNull { it.url == hlsPick.videoOrPrimary.url }?.height ?: 0
+            return if (hlsHeight > directHeight + 120) hlsPick else directPick
+        }
+        if (hlsPick != null) return hlsPick
+
+        // Final fallback: combined HLS entry even when vcodec/acodec tags are missing (e.g. X/Twitter master variant)
+        if (!isAudioTarget && hlsFormats.isNotEmpty()) {
+            val bestHls = hlsFormats
+                .filter { maxHeight == null || it.height <= maxHeight || it.height == 0 }
+                .sortedWith(compareByDescending<VideoFormat> { it.height }.thenByDescending { it.tbr })
+                .firstOrNull()
+            if (bestHls != null) {
+                return ResolvedMediaStreams(
+                    videoOrPrimary = toPart(bestHls),
+                    separateAudio = null,
+                    finalExtension = if (outputFormat == OutputFormat.MKV) "mkv" else "mp4",
+                )
+            }
         }
         return null
     }

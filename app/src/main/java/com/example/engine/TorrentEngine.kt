@@ -1,16 +1,19 @@
 package com.example.engine
 
 import android.content.Context
+import android.net.Network
 import com.yausername.aria2c.Aria2c
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.io.BufferedReader
+import java.net.ServerSocket
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -40,6 +43,7 @@ class TorrentEngine(private val context: Context) {
     private val initMutex = Mutex()
     @Volatile private var initialized = false
     private val processes = ConcurrentHashMap<Long, Process>()
+    private val activeBoosters = ConcurrentHashMap<Long, CellularTorrentBooster>()
     private val torrentRoot = File(context.filesDir, "bf_torrents").apply { if (!exists()) mkdirs() }
     private val aria2StateDir = File(context.filesDir, "bf_aria2_state").apply { if (!exists()) mkdirs() }
 
@@ -50,7 +54,7 @@ class TorrentEngine(private val context: Context) {
         .followSslRedirects(true)
         .build()
 
-    private val defaultTrackers = listOf(
+    private val defaultTrackerList = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
         "udp://open.stealth.si:80/announce",
         "udp://tracker.torrent.eu.org:451/announce",
@@ -65,7 +69,12 @@ class TorrentEngine(private val context: Context) {
         "https://tracker.tamersunion.org:443/announce",
         "http://tracker.openbittorrent.com:80/announce",
         "udp://tracker.moeking.me:6969/announce",
-    ).joinToString(",")
+    )
+    private val defaultTrackers = defaultTrackerList.joinToString(",")
+
+    private fun pickFreePort(): Int = runCatching {
+        ServerSocket(0).use { it.localPort }
+    }.getOrDefault(6881)
 
     suspend fun ensureInitialized(): Boolean = withContext(Dispatchers.IO) {
         if (initialized) return@withContext true
@@ -103,6 +112,10 @@ class TorrentEngine(private val context: Context) {
         taskId: Long,
         target: String,
         chunkConnections: Int,
+        dualEnabled: Boolean = true,
+        cellularNetworkProvider: () -> Network? = { null },
+        cellularClientProvider: () -> OkHttpClient? = { null },
+        onCellularBytes: (Long) -> Unit = {},
         onProgress: (TorrentProgress) -> Unit,
     ): Result<TorrentDownloadResult> = withContext(Dispatchers.IO) {
         if (!ensureInitialized()) {
@@ -158,6 +171,12 @@ class TorrentEngine(private val context: Context) {
             return@withContext Result.failure(IllegalStateException("Torrent cancelled"))
         }
 
+        val btPort = pickFreePort()
+        val initialTorrentFile = File(taskDir, "source.torrent").takeIf {
+            effectiveTarget == it.absolutePath && it.exists()
+        }
+        var booster: CellularTorrentBooster? = null
+        var boosterJob: kotlinx.coroutines.Job? = null
         try {
             val cmd = mutableListOf(
                 aria2Bin.absolutePath,
@@ -166,6 +185,9 @@ class TorrentEngine(private val context: Context) {
                 // CRITICAL on Android: /etc/resolv.conf does not exist, so c-ares async DNS fails!
                 // Disable async-dns so aria2c uses Android Bionic's system DNS resolver.
                 "--async-dns=false",
+                "--listen-port=$btPort",
+                "--bt-save-metadata=true",
+                "--peer-id-prefix=-AR1360-",
                 "--enable-dht=true",
                 "--enable-dht6=true",
                 "--dht-file-path=${dhtFile.absolutePath}",
@@ -213,6 +235,22 @@ class TorrentEngine(private val context: Context) {
             val process = pb.start()
             processes[taskId] = process
 
+            // Launch real pure-Kotlin Cellular BitTorrent peer & web-seed booster when Dual Network is enabled
+            if (dualEnabled) {
+                booster = CellularTorrentBooster(
+                    btPort = btPort,
+                    taskDir = taskDir,
+                    initialTorrentFile = initialTorrentFile,
+                    magnetOrUrl = target,
+                    defaultTrackers = defaultTrackerList,
+                    cellularNetworkProvider = cellularNetworkProvider,
+                    cellularClientProvider = cellularClientProvider,
+                    onCellularBytes = onCellularBytes,
+                )
+                activeBoosters[taskId] = booster
+                boosterJob = booster.start(CoroutineScope(kotlinx.coroutines.currentCoroutineContext()))
+            }
+
             val lastLines = ArrayDeque<String>(24)
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
@@ -229,6 +267,8 @@ class TorrentEngine(private val context: Context) {
 
             val exitCode = process.waitFor()
             processes.remove(taskId)
+            activeBoosters.remove(taskId)?.close()
+            boosterJob?.cancel()
 
             if (exitCode != 0) {
                 val tail = lastLines.lastOrNull {
@@ -274,10 +314,15 @@ class TorrentEngine(private val context: Context) {
         } catch (e: Exception) {
             processes.remove(taskId)
             Result.failure(IllegalStateException(e.message ?: "Torrent download error"))
+        } finally {
+            activeBoosters.remove(taskId)?.close()
+            boosterJob?.cancel()
+            booster?.close()
         }
     }
 
     fun cancel(taskId: Long) {
+        activeBoosters.remove(taskId)?.close()
         processes.remove(taskId)?.let { proc ->
             runCatching {
                 proc.destroy()

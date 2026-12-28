@@ -330,6 +330,14 @@ class DualNetworkManager(private val context: Context) {
 
     fun getDefaultClient(): OkHttpClient = defaultClient
 
+    fun getWifiNetwork(): Network? = synchronized(networkLock) { wifiNetwork }
+
+    fun getCellularNetwork(): Network? = synchronized(networkLock) { cellularNetwork }
+
+    fun getWifiClient(): OkHttpClient? = synchronized(networkLock) { wifiClient }
+
+    fun getCellularClient(): OkHttpClient? = synchronized(networkLock) { cellularClient }
+
     fun getActiveClients(dualEnabled: Boolean, wifiOnly: Boolean): List<BoundClient> {
         // Ensure we pick up any newly available Wi-Fi or Cellular network before starting workers
         if (dualEnabled && (wifiClient == null || cellularClient == null)) {
