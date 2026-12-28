@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.BondingState
 import com.example.data.MediaKind
 import com.example.data.NetworkStatus
+import com.example.data.OutputFormat
 import com.example.engine.BencodeParser
 import com.example.engine.TorrentEngine
 import com.example.engine.YouTubeInnerTubeResolver
@@ -17,6 +18,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONArray
+import org.json.JSONObject
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
@@ -248,6 +251,94 @@ class BoltFetchEngineTest {
         assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://www.youtube.com/embed/dQw4w9WgXcQ"))
         assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://www.youtube.com/live/dQw4w9WgXcQ"))
         assertNull(YouTubeInnerTubeResolver.extractVideoId("https://example.com/watch?v=dQw4w9WgXcQ"))
+    }
+
+    @Test
+    fun `YouTubeInnerTubeResolver infers matching UA and picks best 1440p fallback and audio streams`() {
+        val vrUa = YouTubeInnerTubeResolver.userAgentForGoogleVideoUrl("https://rr1.googlevideo.com/videoplayback?expire=1&c=ANDROID_VR&itag=271")
+        assertNotNull(vrUa)
+        assertTrue(vrUa!!.contains("youtube.vr.oculus"))
+
+        val androidUa = YouTubeInnerTubeResolver.userAgentForGoogleVideoUrl("https://rr1.googlevideo.com/videoplayback?c=ANDROID&itag=137")
+        assertNotNull(androidUa)
+        assertTrue(androidUa!!.contains("com.google.android.youtube"))
+
+        val iosUa = YouTubeInnerTubeResolver.userAgentForGoogleVideoUrl("https://rr1.googlevideo.com/videoplayback?c=IOS&itag=137")
+        assertNotNull(iosUa)
+        assertTrue(iosUa!!.contains("com.google.ios.youtube"))
+
+        assertNull(YouTubeInnerTubeResolver.userAgentForGoogleVideoUrl("https://rr1.googlevideo.com/videoplayback?c=WEB&itag=18"))
+
+        val profile = YouTubeInnerTubeResolver.PROFILES.first()
+        val formatsJson = JSONArray().apply {
+            // Ciphered entry must be skipped
+            put(JSONObject().apply {
+                put("itag", 313)
+                put("mimeType", "video/webm; codecs=\"vp9\"")
+                put("height", 2160)
+                put("signatureCipher", "s=abc")
+            })
+            // 1440p VP9 video-only
+            put(JSONObject().apply {
+                put("itag", 271)
+                put("url", "https://rr1.googlevideo.com/videoplayback?itag=271&c=ANDROID_VR")
+                put("mimeType", "video/webm; codecs=\"vp9\"")
+                put("width", 2560)
+                put("height", 1440)
+                put("fps", 30)
+                put("bitrate", 8_000_000L)
+                put("contentLength", "50000000")
+            })
+            // 1080p AVC MP4 video-only
+            put(JSONObject().apply {
+                put("itag", 137)
+                put("url", "https://rr1.googlevideo.com/videoplayback?itag=137&c=ANDROID_VR")
+                put("mimeType", "video/mp4; codecs=\"avc1.640028\"")
+                put("width", 1920)
+                put("height", 1080)
+                put("fps", 30)
+                put("bitrate", 4_000_000L)
+                put("contentLength", "25000000")
+            })
+            // M4A audio-only
+            put(JSONObject().apply {
+                put("itag", 140)
+                put("url", "https://rr1.googlevideo.com/videoplayback?itag=140&c=ANDROID_VR")
+                put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
+                put("bitrate", 128_000L)
+                put("contentLength", "3000000")
+            })
+        }
+
+        val parsed = mutableListOf<YouTubeInnerTubeResolver.InnerTubeFormat>()
+        YouTubeInnerTubeResolver.parseFormatsInto(formatsJson, profile, parsed)
+        assertEquals(3, parsed.size)
+
+        // 1440p request picks VP9 271 + M4A 140 with safe mkv container
+        val res1440 = YouTubeInnerTubeResolver.pickBestStreams(parsed, 1440, false, OutputFormat.MP4, profile.name)
+        assertNotNull(res1440)
+        assertEquals("271", res1440!!.videoOrPrimary.formatId)
+        assertEquals("140", res1440.separateAudio?.formatId)
+        assertEquals("mkv", res1440.finalExtension)
+        assertEquals(profile.userAgent, res1440.videoOrPrimary.headers["User-Agent"])
+
+        // 1080p request picks AVC MP4 137 + M4A 140 with mp4 container
+        val res1080 = YouTubeInnerTubeResolver.pickBestStreams(parsed, 1080, false, OutputFormat.MP4, profile.name)
+        assertNotNull(res1080)
+        assertEquals("137", res1080!!.videoOrPrimary.formatId)
+        assertEquals("mp4", res1080.finalExtension)
+
+        // 2160p request gracefully falls back to highest available (1440p) instead of failing
+        val res2160 = YouTubeInnerTubeResolver.pickBestStreams(parsed, 2160, false, OutputFormat.MP4, profile.name)
+        assertNotNull(res2160)
+        assertEquals("271", res2160!!.videoOrPrimary.formatId)
+
+        // Audio-only request picks M4A 140
+        val resAudio = YouTubeInnerTubeResolver.pickBestStreams(parsed, null, true, OutputFormat.MP3, profile.name)
+        assertNotNull(resAudio)
+        assertEquals("140", resAudio!!.videoOrPrimary.formatId)
+        assertNull(resAudio.separateAudio)
+        assertEquals("mp3", resAudio.finalExtension)
     }
 
     private fun bencodeInt(value: Long): ByteArray = "i${value}e".toByteArray(Charsets.US_ASCII)

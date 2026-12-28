@@ -32,6 +32,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.BufferedOutputStream
 import java.io.File
@@ -578,6 +579,52 @@ class ChunkedDownloadEngine(
         // Phase 1: Always resolve stream URL(s) first (video, audio, OR HLS) so EVERY platform —
         // YouTube, Facebook, Instagram, X/Twitter, TikTok, Reddit, Vimeo, Twitch, AND audio formats
         // (MP3, FLAC, OGG, M4A, AAC, WAV) — uses BOTH Wi-Fi AND Mobile Data simultaneously!
+        val isYtUrl = Formatters.isYouTubeUrl(entity.url) || YouTubeInnerTubeResolver.extractVideoId(entity.url) != null
+        val isAudioTarget = outFormat in setOf(
+            OutputFormat.MP3, OutputFormat.M4A, OutputFormat.AAC,
+            OutputFormat.WAV, OutputFormat.FLAC, OutputFormat.OGG,
+        )
+        val requestedMaxHeight = Regex("""height<=(\d+)""").find(entity.formatSelector)?.groupValues?.get(1)?.toIntOrNull()
+
+        suspend fun tryDualStart(streams: ResolvedMediaStreams): Boolean = try {
+            if (streams.videoOrPrimary.isHls) {
+                downloadResolvedHlsDual(entity, streams, clients, tracker, settings, outFormat)
+            } else {
+                downloadResolvedStreamsDualChunked(entity, streams, clients, tracker, settings, outFormat)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("BoltFetch", "Phase-1 dual download failed: ${e.message}")
+            false
+        }
+
+        // Phase 1A (YouTube fast path): query InnerTube directly over the primary radio (~300ms,
+        // matching User-Agent, unencrypted direct googlevideo.com URLs, zero Python spawn).
+        var innerTubeFallback: ResolvedMediaStreams? = null
+        if (isYtUrl && clients.isNotEmpty()) {
+            val primaryYt = withContext(Dispatchers.IO) {
+                YouTubeInnerTubeResolver.resolveBestStreams(
+                    client = clients.first().client,
+                    rawUrl = entity.url,
+                    maxHeight = requestedMaxHeight,
+                    isAudioTarget = isAudioTarget,
+                    outputFormat = outFormat,
+                )
+            }
+            if (primaryYt != null) {
+                innerTubeFallback = primaryYt
+                // Try direct dual-network download immediately for audio, unspecified height, or when
+                // InnerTube returns a direct stream pair (avoids slow yt-dlp delays/format errors).
+                if (isAudioTarget || requestedMaxHeight == null || requestedMaxHeight <= 1080) {
+                    if (tryDualStart(primaryYt)) return
+                    innerTubeFallback = null
+                }
+            }
+        }
+
+        // Phase 1B: yt-dlp direct stream extraction (used for all non-YouTube platforms, or for
+        // high-res 1440p/4K YouTube when InnerTube didn't expose that exact height directly).
         val resolvedRes = youtubeDLEngine.extractDirectStreams(
             rawUrl = entity.url,
             formatSelector = entity.formatSelector,
@@ -585,21 +632,39 @@ class ChunkedDownloadEngine(
         )
         val resolved = resolvedRes.getOrNull()
         if (resolved != null) {
-            val dualOk = try {
-                if (resolved.videoOrPrimary.isHls) {
-                    downloadResolvedHlsDual(entity, resolved, clients, tracker, settings, outFormat)
-                } else {
-                    downloadResolvedStreamsDualChunked(entity, resolved, clients, tracker, settings, outFormat)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.w("BoltFetch", "Phase-1 dual download fell back to yt-dlp: ${e.message}")
-                false
-            }
-            if (dualOk) return
+            if (tryDualStart(resolved)) return
         } else if (resolvedRes.isFailure) {
             android.util.Log.w("BoltFetch", "Direct stream resolve skipped: ${resolvedRes.exceptionOrNull()?.message}")
+        }
+
+        // Phase 1C: If yt-dlp couldn't probe/deliver a direct dual-network YouTube stream (e.g. 403 or
+        // requested format unavailable), retry with the saved InnerTube direct streams so BOTH
+        // Wi-Fi AND Mobile Data still bond cleanly instead of failing in Phase 2.
+        if (innerTubeFallback != null) {
+            android.util.Log.i("BoltFetch", "Using InnerTube fallback streams for dual-network YouTube download")
+            if (tryDualStart(innerTubeFallback)) return
+        } else if (isYtUrl && clients.size >= 2) {
+            val secYt = withContext(Dispatchers.IO) {
+                YouTubeInnerTubeResolver.resolveBestStreams(
+                    client = clients[1].client,
+                    rawUrl = entity.url,
+                    maxHeight = requestedMaxHeight,
+                    isAudioTarget = isAudioTarget,
+                    outputFormat = outFormat,
+                )
+            }
+            if (secYt != null) {
+                val reordered = listOf(clients[1], clients[0])
+                val ok = try {
+                    downloadResolvedStreamsDualChunked(entity, secYt, reordered, tracker, settings, outFormat)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("BoltFetch", "Cellular-primary YouTube dual start failed: ${e.message}")
+                    false
+                }
+                if (ok) return
+            }
         }
 
         // Phase 2: Fallback to full yt-dlp subprocess (handles encrypted HLS/DASH, unusual sites, etc.)
@@ -825,6 +890,7 @@ class ChunkedDownloadEngine(
                                 cellClient = secClient,
                                 rawUrl = entity.url,
                                 targetFormatIds = wantedIds,
+                                preferredClientName = resolved.clientProfileName,
                             )
                             val cVideo = primaryPart.formatId.takeIf { it.isNotBlank() }?.let { ytResolved[it] }
                             if (cVideo != null) {

@@ -54,6 +54,7 @@ data class ResolvedMediaStreams(
     val videoOrPrimary: ResolvedStreamPart,
     val separateAudio: ResolvedStreamPart? = null,
     val finalExtension: String,
+    val clientProfileName: String? = null,
 )
 
 class YoutubeDLEngine(private val context: Context) {
@@ -175,6 +176,11 @@ class YoutubeDLEngine(private val context: Context) {
                     break
                 }
             }
+        }
+
+        // Fast InnerTube fallback for YouTube if yt-dlp returned no usable formats/failed
+        if (Formatters.isYouTubeUrl(url)) {
+            YouTubeInnerTubeResolver.inspectVideo(helperHttp, url)?.let { return@withContext Result.success(it) }
         }
 
         // Direct HTML/embed fallback for Facebook & Instagram public reels/videos
@@ -422,8 +428,8 @@ class YoutubeDLEngine(private val context: Context) {
             "bestaudio/best"
         } else {
             val hMatch = Regex("""height<=(\d+)""").find(formatSelector)?.groupValues?.get(1)
-            if (hMatch != null) "best[height<=$hMatch][ext=mp4]/best[height<=$hMatch]/best[ext=mp4]/best"
-            else "best[ext=mp4]/best"
+            if (hMatch != null) "bv*[height<=$hMatch]+ba/b[height<=$hMatch]/best[height<=$hMatch]/bv*+ba/b"
+            else "bv*+ba/b"
         }
 
         // Cap Python yt-dlp fragments (4 on YouTube to prevent GIL/403 stalls, 8 on other sites);
@@ -573,9 +579,11 @@ class YoutubeDLEngine(private val context: Context) {
     private fun buildInspectStrategies(url: String): List<InspectStrategy> = when {
         Formatters.isYouTubeUrl(url) -> listOf(
             InspectStrategy(url, extractorArgs = "youtube:player_client=android_vr"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=android"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=ios"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=mweb"),
+            InspectStrategy(url, extractorArgs = "youtube:player_client=web_safari"),
             InspectStrategy(url),
-            InspectStrategy(url, extractorArgs = "youtube:player_client=ios,mweb"),
-            InspectStrategy(url, extractorArgs = "youtube:player_client=tv_embedded,web_safari"),
         )
         Formatters.isFacebookUrl(url) -> listOf(
             InspectStrategy(url, userAgent = DESKTOP_UA, referer = "https://www.facebook.com/"),
@@ -603,15 +611,22 @@ class YoutubeDLEngine(private val context: Context) {
         safeFragments: Int,
     ): List<DownloadStrategy> {
         val primarySelector = formatSelector.ifBlank {
-            if (isAudioTarget) "bestaudio/best" else "bestvideo+bestaudio/best"
+            if (isAudioTarget) "bestaudio/best" else "bv*+ba/b"
+        }
+        val ytHeight = Regex("""height<=(\d+)""").find(primarySelector)?.groupValues?.get(1)
+        val ytPreferredSelector = when {
+            isAudioTarget -> "bestaudio/best"
+            ytHeight != null -> "bestvideo[height<=$ytHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$ytHeight]+bestaudio/bv*[height<=$ytHeight]+ba/b[height<=$ytHeight]/bv*+ba/b"
+            else -> "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bv*+ba/b"
         }
         return when {
             Formatters.isYouTubeUrl(url) -> listOf(
-                DownloadStrategy(url, primarySelector, false, safeFragments, extractorArgs = "youtube:player_client=android_vr"),
-                DownloadStrategy(url, primarySelector, false, 2),
-                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=ios,mweb"),
-                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=tv_embedded,web_safari", updateChannel = YoutubeDL.UpdateChannel.STABLE),
-                DownloadStrategy(url, "best[ext=mp4]/best", true, 1, forceIpv4 = true, updateChannel = YoutubeDL.UpdateChannel.NIGHTLY),
+                DownloadStrategy(url, ytPreferredSelector, false, safeFragments, extractorArgs = "youtube:player_client=android_vr"),
+                DownloadStrategy(url, ytPreferredSelector, false, 2, extractorArgs = "youtube:player_client=android"),
+                DownloadStrategy(url, ytPreferredSelector, true, 1, extractorArgs = "youtube:player_client=ios"),
+                DownloadStrategy(url, progressiveFallback, true, 1, extractorArgs = "youtube:player_client=mweb"),
+                DownloadStrategy(url, "bv*+ba/b", true, 1, extractorArgs = "youtube:player_client=web_safari", updateChannel = YoutubeDL.UpdateChannel.STABLE),
+                DownloadStrategy(url, "bv*+ba/b", true, 1, forceIpv4 = true, updateChannel = YoutubeDL.UpdateChannel.NIGHTLY),
             )
             Formatters.isFacebookUrl(url) -> listOf(
                 DownloadStrategy(url, if (isAudioTarget) "bestaudio/best" else "best[ext=mp4]/bestvideo+bestaudio/best", false, safeFragments, userAgent = DESKTOP_UA, referer = "https://www.facebook.com/"),
@@ -679,7 +694,8 @@ class YoutubeDLEngine(private val context: Context) {
                 }
             }
             if (isGoogleVideo && map.keys.none { it.equals("User-Agent", true) }) {
-                map["User-Agent"] = DESKTOP_UA
+                map["User-Agent"] = YouTubeInnerTubeResolver.userAgentForGoogleVideoUrl(f.url.orEmpty())
+                    ?: DESKTOP_UA
             }
             return map
         }
@@ -1160,7 +1176,7 @@ class YoutubeDLEngine(private val context: Context) {
                 else -> "${h}p"
             }
             val fpsNote = bestAtHeight?.fps?.takeIf { it >= 50 }?.let { " ${it}fps" }.orEmpty()
-            val selector = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best"
+            val selector = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/bv*+ba/b"
             variants.add(
                 MediaVariant(
                     id = "yt_h_$h",
