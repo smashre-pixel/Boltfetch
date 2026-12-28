@@ -27,6 +27,7 @@ data class TorrentProgress(
     val downloadedBytes: Long,
     val totalBytes: Long,
     val speedBytesPerSec: Long,
+    val uploadSpeedBytesPerSec: Long = 0L,
     val percent: Int,
     val peers: Int,
     val statusLine: String,
@@ -442,21 +443,24 @@ class TorrentEngine(private val context: Context) {
         runCatching { File(torrentRoot, "t_$taskId").deleteRecursively() }
     }
 
-    private fun parseAria2Progress(line: String): TorrentProgress? {
+    internal fun parseAria2Progress(line: String): TorrentProgress? {
         if (!line.contains('%') && !line.contains("DL:") && !line.contains("CN:")) return null
         val pct = Regex("""\((\d{1,3})%\)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val peers = Regex("""CN:(\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val dlSpeedStr = Regex("""DL:([\d.]+[A-Za-z]+)""").find(line)?.groupValues?.get(1)
+        val ulSpeedStr = Regex("""UL:([\d.]+[A-Za-z]+)""").find(line)?.groupValues?.get(1)
         val sizePair = Regex("""([\d.]+[A-Za-z]+)/([\d.]+[A-Za-z]+)""").find(line)
 
         val doneBytes = sizePair?.groupValues?.get(1)?.let(::parseSizeBytes) ?: 0L
         val totalBytes = sizePair?.groupValues?.get(2)?.let(::parseSizeBytes) ?: -1L
         val speedBps = dlSpeedStr?.let(::parseSizeBytes) ?: 0L
+        val uploadBps = ulSpeedStr?.let(::parseSizeBytes) ?: 0L
 
         return TorrentProgress(
             downloadedBytes = doneBytes,
             totalBytes = totalBytes,
             speedBytesPerSec = speedBps,
+            uploadSpeedBytesPerSec = uploadBps,
             percent = pct.coerceIn(0, 100),
             peers = peers,
             statusLine = line,

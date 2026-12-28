@@ -15,6 +15,7 @@ import com.example.data.SniffedMedia
 import com.example.data.SourceKind
 import com.example.data.SpeedSample
 import com.example.engine.MediaStoreSaver
+import com.example.engine.TorrentLiveStats
 import com.example.ui.theme.ThemeMode
 import com.example.util.Formatters
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +70,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NetworkStatus())
 
     val speedHistories: StateFlow<Map<Long, List<SpeedSample>>> = engine.speedHistories
+
+    val torrentLiveStats: StateFlow<Map<Long, TorrentLiveStats>> = engine.torrentLiveStats
 
     private val _selectedTab = MutableStateFlow(AppTab.QUEUE)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()

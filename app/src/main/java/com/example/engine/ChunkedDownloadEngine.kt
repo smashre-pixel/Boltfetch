@@ -53,6 +53,11 @@ data class NotificationSnapshot(
     val totalBps: Long,
 )
 
+data class TorrentLiveStats(
+    val uploadSpeedBps: Long = 0L,
+    val peerCount: Int = 0,
+)
+
 class ChunkedDownloadEngine(
     private val context: Context,
     private val dao: DownloadDao,
@@ -69,6 +74,9 @@ class ChunkedDownloadEngine(
 
     private val _speedHistories = MutableStateFlow<Map<Long, List<SpeedSample>>>(emptyMap())
     val speedHistories: StateFlow<Map<Long, List<SpeedSample>>> = _speedHistories.asStateFlow()
+
+    private val _torrentLiveStats = MutableStateFlow<Map<Long, TorrentLiveStats>>(emptyMap())
+    val torrentLiveStats: StateFlow<Map<Long, TorrentLiveStats>> = _torrentLiveStats.asStateFlow()
 
     private class LiveSpeedTracker(
         val wifiBytesWindow: AtomicLong = AtomicLong(0),
@@ -440,8 +448,9 @@ class ChunkedDownloadEngine(
     ) {
         val id = entity.id
         dao.updateProgress(
-            id, DownloadStatus.PROBING, 0L, entity.totalBytes,
-            0L, 0L, 0L, 0L, 0L, 0, 100, null,
+            id, DownloadStatus.PROBING, entity.downloadedBytes, entity.totalBytes,
+            0L, 0L, 0L, entity.wifiBytesDownloaded, entity.cellularBytesDownloaded,
+            entity.completedSegments, 100, null,
         )
         val visualChunks = ensureSyntheticChunks(id, entity.chunkCount.coerceIn(1, 32))
         val dualAllowed = entity.dualNetworkEnabled && settings.dualNetworkEnabled && !settings.wifiOnlyMode
@@ -464,6 +473,9 @@ class ChunkedDownloadEngine(
             },
             onProgress = { prog ->
                 if (finished.get()) return@downloadTorrent
+                _torrentLiveStats.update {
+                    it + (id to TorrentLiveStats(uploadSpeedBps = prog.uploadSpeedBytesPerSec, peerCount = prog.peers))
+                }
                 val now = System.currentTimeMillis()
                 val cellBps = tracker.lastCellBps
                 val wifiBps = (prog.speedBytesPerSec - cellBps).coerceAtLeast(0L)
@@ -473,7 +485,7 @@ class ChunkedDownloadEngine(
                     lastEmitMs = now
                     val total = if (prog.totalBytes > 0L) prog.totalBytes else entity.totalBytes
                     val done = if (prog.downloadedBytes > 0L) prog.downloadedBytes
-                    else if (total > 0L) (prog.percent / 100.0 * total).toLong() else 0L
+                    else if (total > 0L) (prog.percent / 100.0 * total).toLong() else entity.downloadedBytes
                     val cellTotal = tracker.totalCellBytes.get()
                     val wifiTotal = (done - cellTotal).coerceAtLeast(0L)
                     tracker.totalWifiBytes.set(wifiTotal)
@@ -511,6 +523,7 @@ class ChunkedDownloadEngine(
             },
         )
         finished.set(true)
+        _torrentLiveStats.update { it - id }
 
         result.fold(
             onSuccess = { dl ->
@@ -1223,9 +1236,10 @@ class ChunkedDownloadEngine(
         var supportsRanges = entity.supportsRanges
         var mimeType = entity.mimeType
 
-        // Probe server if size is unknown
+        // Probe server if size is unknown (fail over to secondary active network if primary drops)
         if (totalBytes <= 0L) {
             var attempt = 0
+            var probeClient = primaryClient
             while (true) {
                 attempt++
                 val probeReq = Request.Builder()
@@ -1235,7 +1249,8 @@ class ChunkedDownloadEngine(
                     .header("Range", "bytes=0-0")
                     .apply { if (!entity.refererUrl.isNullOrBlank()) header("Referer", entity.refererUrl!!) }
                     .build()
-                val shouldRetry = primaryClient.newCall(probeReq).execute().use { resp ->
+                val shouldRetry = try {
+                    probeClient.newCall(probeReq).execute().use { resp ->
                     if (resp.code == 429 && attempt <= 2) {
                         val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 8L) ?: 2L
                         waitSec * 1000L
@@ -1262,6 +1277,15 @@ class ChunkedDownloadEngine(
                         }
                         if (detectedMime.isNotBlank()) mimeType = detectedMime
                         0L
+                    }
+                }
+                } catch (e: java.io.IOException) {
+                    val altClient = clients.firstOrNull { it.client !== probeClient }?.client
+                    if (altClient != null && attempt <= 2) {
+                        probeClient = altClient
+                        300L
+                    } else {
+                        throw e
                     }
                 }
                 if (shouldRetry > 0L) {
@@ -1525,10 +1549,12 @@ class ChunkedDownloadEngine(
 
             val workers = workerBounds.map { bound ->
                 launch(Dispatchers.IO) {
+                    var currentBound = bound
                     var failedSecondaryOnThisWorker = false
                     var waitedForSecondaryUrl = false
+                    var failovers = 0
                     while (isActive) {
-                        var effectiveBound = if (failedSecondaryOnThisWorker && allowSecondary403Fallback) clients.first() else bound
+                        var effectiveBound = if (failedSecondaryOnThisWorker && allowSecondary403Fallback) clients.first() else currentBound
                         var isSecondaryLane = effectiveBound != clients.first()
                         if (isSecondaryLane && waitForSecondaryBeforeFirstRequest && !waitedForSecondaryUrl) {
                             waitedForSecondaryUrl = true
@@ -1560,12 +1586,13 @@ class ChunkedDownloadEngine(
                                 overrideUrl = secOverride?.url,
                             )
                             finishTask(task)
+                        } catch (e: CancellationException) {
+                            requeueTask(task)
+                            throw e
                         } catch (e: Exception) {
                             val msg = e.message.orEmpty()
                             val isAuthReject = msg.contains("403") || msg.contains("401")
                             if (allowSecondary403Fallback && isSecondaryLane && isAuthReject) {
-                                // If a Mobile-Data-signed URL is still resolving via LocalCellularProxy, wait for it
-                                // instead of giving up and falling back to Wi-Fi!
                                 if (!waitedForSecondaryUrl && secondaryResolveJob != null && secondaryResolveJob.isActive) {
                                     waitedForSecondaryUrl = true
                                     secondaryResolveJob.join()
@@ -1580,6 +1607,26 @@ class ChunkedDownloadEngine(
                                 }
                                 failedSecondaryOnThisWorker = true
                                 requeueTask(task)
+                            } else if (e is java.io.IOException && failovers < 3) {
+                                // Seamless radio failover: if Wi-Fi drops keep downloading on Mobile Data (and vice versa)!
+                                val liveClients = networkManager.getActiveClients(
+                                    dualEnabled = entity.dualNetworkEnabled,
+                                    wifiOnly = false,
+                                )
+                                val surviving = liveClients.firstOrNull { it.lane != effectiveBound.lane }
+                                if (surviving != null) {
+                                    failovers++
+                                    if (surviving.lane != clients.first().lane && secondaryLazyResolver != null && secondarySourceRef?.get() == null) {
+                                        secondaryLazyResolver(surviving)
+                                    }
+                                    currentBound = surviving
+                                    failedSecondaryOnThisWorker = false
+                                    requeueTask(task)
+                                    delay(250L)
+                                    continue
+                                }
+                                finishTask(task)
+                                throw e
                             } else {
                                 finishTask(task)
                                 throw e

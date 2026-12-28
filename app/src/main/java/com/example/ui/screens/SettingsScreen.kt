@@ -54,6 +54,7 @@ import com.example.ui.theme.LocalBoltColors
 import com.example.ui.theme.MonoMetricMedium
 import com.example.ui.theme.MonoMetricSmall
 import com.example.ui.theme.ThemeMode
+import com.example.util.Formatters
 import kotlin.math.roundToInt
 
 @Composable
@@ -70,6 +71,8 @@ fun SettingsScreen(
     onSetClipboardMonitor: (Boolean) -> Unit,
     onSetCellularWarnMb: (Int) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit,
+    totalWifiBytes: Long = 0L,
+    totalCellularBytes: Long = 0L,
     modifier: Modifier = Modifier,
 ) {
     val bolt = LocalBoltColors.current
@@ -171,6 +174,38 @@ fun SettingsScreen(
                             style = MonoMetricSmall,
                             color = if (networkStatus.cellularConnected) bolt.cellular else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+        }
+
+        // Real Measured Network Usage Statistics
+        item {
+            val totalUsed = totalWifiBytes + totalCellularBytes
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, bolt.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Measured Data Usage", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column {
+                            Text("Wi-Fi", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(Formatters.formatBytes(totalWifiBytes), style = MonoMetricMedium, color = bolt.wifi)
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Mobile Data", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(Formatters.formatBytes(totalCellularBytes), style = MonoMetricMedium, color = bolt.cellular)
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("Total", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(Formatters.formatBytes(totalUsed), style = MonoMetricMedium, color = bolt.success)
+                        }
                     }
                 }
             }
@@ -368,7 +403,7 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Engine Notes", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        text = "• Social platforms (YouTube, Instagram, Facebook, TikTok, X, Reddit, etc.) are extracted via bundled yt-dlp + FFmpeg for full resolution picking and MP3/M4A/WAV/FLAC conversion.\n• Tap 'Update yt-dlp Engine' whenever a platform changes its player rules.\n• Direct file links & HLS streams use BoltFetch's dual-network Wi-Fi + Mobile Data chunk engine.",
+                        text = "• Social platforms (YouTube, Instagram, Facebook, TikTok, X, Reddit, etc.) are extracted via bundled yt-dlp + FFmpeg (plus direct YouTube InnerTube & Instagram fallback for public posts/reels/images/carousels).\n• Public Google Drive & Dropbox share links normalize automatically to direct downloads.\n• On-device bonding uses real bound Wi-Fi & Cellular sockets (Byte-Range segmentation, HLS striping, and BEP-3 Cellular torrent peer bridging) with zero root/VPN. Packet-level single-TCP bonding requires an external MPTCP/MPQUIC/VPN bonding server.\n• Tap 'Update yt-dlp Engine' whenever a platform updates its player.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

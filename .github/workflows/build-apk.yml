@@ -132,12 +132,12 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" BoltFetch.apk --clobber
             gh release edit "$TAG" \
-              --title "BoltFetch Latest APK (v1.6)" \
+              --title "BoltFetch Latest APK (v1.7)" \
               --notes "Tap BoltFetch.apk below to download and install directly (no ZIP extraction needed)." \
               --latest
           else
             gh release create "$TAG" BoltFetch.apk \
-              --title "BoltFetch Latest APK (v1.6)" \
+              --title "BoltFetch Latest APK (v1.7)" \
               --notes "Tap BoltFetch.apk below to download and install directly (no ZIP extraction needed)." \
               --latest
           fi

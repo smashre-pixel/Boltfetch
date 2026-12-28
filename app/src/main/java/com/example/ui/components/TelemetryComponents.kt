@@ -54,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.BondingState
 import com.example.data.ChunkEntity
 import com.example.data.DownloadStatus
 import com.example.data.MediaKind
@@ -275,11 +276,13 @@ fun DualNetworkHeaderBar(
                         Text(
                             text = when {
                                 wifiOnly -> "Wi-Fi Only Mode"
-                                dualEnabled && networkStatus.dualReady -> "Dual Boost Active"
+                                dualEnabled && networkStatus.bondingState == BondingState.BONDING_ACTIVE -> "Bonding Active • Wi-Fi + Cell"
+                                dualEnabled && networkStatus.bondingState == BondingState.DUAL_READY -> "Dual Ready • Both Online"
                                 dualEnabled && networkStatus.wifiConnected && !networkStatus.cellularConnected ->
                                     if (!networkStatus.cellularToggleEnabled) "Turn on Mobile Data" else "Connecting Mobile Data…"
-                                dualEnabled && !networkStatus.wifiConnected && networkStatus.cellularConnected -> "Waiting for Wi-Fi"
-                                dualEnabled -> "Dual Boost Waiting"
+                                dualEnabled && !networkStatus.wifiConnected && networkStatus.cellularConnected -> "Mobile Data Only"
+                                dualEnabled && !networkStatus.wifiConnected && !networkStatus.cellularConnected -> "Offline"
+                                dualEnabled -> "Bonding Unavailable"
                                 else -> "Single Network"
                             },
                             style = MaterialTheme.typography.titleSmall,

@@ -164,6 +164,8 @@ object Formatters {
             host.contains("pinterest") -> "Pinterest"
             host.contains("dailymotion") -> "Dailymotion"
             host.contains("soundcloud") -> "SoundCloud"
+            host.contains("drive.google.com") || host == "drive.usercontent.google.com" -> "Google Drive"
+            host.contains("dropbox.com") || host.contains("dropboxusercontent.com") -> "Dropbox"
             host.isNotBlank() -> host
             else -> "Web Link"
         }
@@ -172,6 +174,37 @@ object Formatters {
     fun isYouTubeUrl(url: String): Boolean = extractHostLabel(url) == "YouTube"
     fun isFacebookUrl(url: String): Boolean = extractHostLabel(url) == "Facebook"
     fun isInstagramUrl(url: String): Boolean = extractHostLabel(url) == "Instagram"
+    fun isGoogleDriveUrl(url: String): Boolean = extractHostLabel(url) == "Google Drive"
+    fun isDropboxUrl(url: String): Boolean = extractHostLabel(url) == "Dropbox"
+
+    fun extractInstagramShortcode(url: String): String? {
+        return Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.get(1)
+    }
+
+    /**
+     * Converts publicly shared Google Drive or Dropbox viewer links into direct download endpoints.
+     * Private/authenticated links still require sign-in and are never bypassed.
+     */
+    fun normalizeCloudDownloadUrl(url: String): String {
+        val trimmed = url.trim()
+        if (isGoogleDriveUrl(trimmed)) {
+            val fileId = Regex("""/file/d/([A-Za-z0-9_-]+)""").find(trimmed)?.groupValues?.get(1)
+                ?: Regex("""[?&]id=([A-Za-z0-9_-]+)""").find(trimmed)?.groupValues?.get(1)
+            if (!fileId.isNullOrBlank()) {
+                return "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+            }
+        }
+        if (isDropboxUrl(trimmed) && trimmed.contains("dropbox.com", ignoreCase = true)) {
+            return when {
+                trimmed.contains("dl=0") -> trimmed.replace("dl=0", "dl=1")
+                trimmed.contains("dl=1") -> trimmed
+                trimmed.contains("?") -> "$trimmed&dl=1"
+                else -> "$trimmed?dl=1"
+            }
+        }
+        return trimmed
+    }
 
     fun isSocialHost(url: String): Boolean {
         val label = extractHostLabel(url)
@@ -235,14 +268,25 @@ object Formatters {
     }
 
     fun isMediaStreamUrl(url: String): Boolean {
-        if (isAnalyticsOrTrackerUrl(url)) return false
         val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        if (url.contains("cdninstagram.com", ignoreCase = true) &&
+            !url.contains("static.cdninstagram.com", ignoreCase = true) &&
+            !url.contains("profile_pic", ignoreCase = true) &&
+            (clean.endsWith(".mp4") || clean.endsWith(".jpg") || clean.endsWith(".webp"))
+        ) {
+            return true
+        }
+        if (isAnalyticsOrTrackerUrl(url)) return false
         val exts = listOf(".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
         return exts.any { clean.endsWith(it) } ||
             url.contains("mime=video", ignoreCase = true) ||
             url.contains("mime=audio", ignoreCase = true) ||
             (url.contains("videoplayback", ignoreCase = true) && !clean.endsWith(".gif")) ||
-            (url.contains("fbcdn.net", ignoreCase = true) && (clean.endsWith(".mp4") || url.contains("bytestart", true))) ||
-            (url.contains("cdninstagram.com", ignoreCase = true) && clean.endsWith(".mp4"))
+            (url.contains("fbcdn.net", ignoreCase = true) && (clean.endsWith(".mp4") || url.contains("bytestart", true)))
+    }
+
+    fun isDirectImageUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return clean.endsWith(".jpg") || clean.endsWith(".jpeg") || clean.endsWith(".png") || clean.endsWith(".webp")
     }
 }

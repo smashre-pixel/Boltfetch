@@ -173,6 +173,7 @@ private fun BoltFetchRootScreen(viewModel: MainViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val networkStatus by viewModel.networkStatus.collectAsStateWithLifecycle()
     val speedHistories by viewModel.speedHistories.collectAsStateWithLifecycle()
+    val torrentLiveStats by viewModel.torrentLiveStats.collectAsStateWithLifecycle()
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val queueFilter by viewModel.queueFilter.collectAsStateWithLifecycle()
     val inspectedId by viewModel.inspectedDownloadId.collectAsStateWithLifecycle()
@@ -351,6 +352,7 @@ private fun BoltFetchRootScreen(viewModel: MainViewModel) {
                             chunks = chunksByDownload[inspectedEntity.id].orEmpty(),
                             speedHistory = speedHistories[inspectedEntity.id].orEmpty(),
                             isExtracting = extractingId == inspectedEntity.id,
+                            torrentLiveStats = torrentLiveStats[inspectedEntity.id],
                             onBack = viewModel::closeInspector,
                             onPause = { viewModel.pauseDownload(inspectedEntity.id) },
                             onResume = { viewModel.resumeDownload(inspectedEntity.id) },
@@ -399,20 +401,26 @@ private fun BoltFetchRootScreen(viewModel: MainViewModel) {
                                     onExtractAudio = viewModel::extractAudio,
                                     onDeleteFile = { entity -> viewModel.deleteDownload(entity.id, deleteFile = true) },
                                 )
-                                AppTab.SETTINGS -> SettingsScreen(
-                                    settings = settings,
-                                    networkStatus = networkStatus,
-                                    ytdlpVersion = ytdlpVersion,
-                                    isUpdatingYtdlp = isUpdatingYtdlp,
-                                    onUpdateYtdlp = viewModel::updateYtdlpEngine,
-                                    onSetDualNetwork = viewModel::setDualNetworkEnabled,
-                                    onSetWifiOnly = viewModel::setWifiOnlyMode,
-                                    onSetDefaultChunks = viewModel::setDefaultChunkCount,
-                                    onSetMaxConcurrent = viewModel::setMaxConcurrentDownloads,
-                                    onSetClipboardMonitor = viewModel::setClipboardMonitor,
-                                    onSetCellularWarnMb = viewModel::setCellularWarnMb,
-                                    onSetThemeMode = viewModel::setThemeMode,
-                                )
+                                AppTab.SETTINGS -> {
+                                    val totalWifi = remember(downloads) { downloads.sumOf { it.wifiBytesDownloaded } }
+                                    val totalCell = remember(downloads) { downloads.sumOf { it.cellularBytesDownloaded } }
+                                    SettingsScreen(
+                                        settings = settings,
+                                        networkStatus = networkStatus,
+                                        ytdlpVersion = ytdlpVersion,
+                                        isUpdatingYtdlp = isUpdatingYtdlp,
+                                        onUpdateYtdlp = viewModel::updateYtdlpEngine,
+                                        onSetDualNetwork = viewModel::setDualNetworkEnabled,
+                                        onSetWifiOnly = viewModel::setWifiOnlyMode,
+                                        onSetDefaultChunks = viewModel::setDefaultChunkCount,
+                                        onSetMaxConcurrent = viewModel::setMaxConcurrentDownloads,
+                                        onSetClipboardMonitor = viewModel::setClipboardMonitor,
+                                        onSetCellularWarnMb = viewModel::setCellularWarnMb,
+                                        onSetThemeMode = viewModel::setThemeMode,
+                                        totalWifiBytes = totalWifi,
+                                        totalCellularBytes = totalCell,
+                                    )
+                                }
                             }
                         }
                     }

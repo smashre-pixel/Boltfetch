@@ -51,7 +51,9 @@ import com.example.data.DownloadEntity
 import com.example.data.DownloadStatus
 import com.example.data.MediaKind
 import com.example.data.NetworkLane
+import com.example.data.SourceKind
 import com.example.data.SpeedSample
+import com.example.engine.TorrentLiveStats
 import com.example.ui.components.ChunkAllocationBar
 import com.example.ui.components.DualSpeedGraph
 import com.example.ui.components.MetaChip
@@ -67,6 +69,7 @@ fun DownloadInspectorScreen(
     chunks: List<ChunkEntity>,
     speedHistory: List<SpeedSample>,
     isExtracting: Boolean,
+    torrentLiveStats: TorrentLiveStats? = null,
     onBack: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -161,6 +164,24 @@ fun DownloadInspectorScreen(
                             style = MonoMetricSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+
+                    if (entity.sourceKind == SourceKind.TORRENT && torrentLiveStats != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MetaChip(
+                                text = "UL ${Formatters.formatSpeed(torrentLiveStats.uploadSpeedBps)}",
+                                accent = bolt.cellular,
+                                container = bolt.cellularContainer,
+                            )
+                            MetaChip(
+                                text = "${torrentLiveStats.peerCount} Peers",
+                                accent = bolt.wifi,
+                                container = bolt.wifiContainer,
+                            )
+                        }
                     }
 
                     // Action Buttons

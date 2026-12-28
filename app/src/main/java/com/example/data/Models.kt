@@ -24,6 +24,15 @@ enum class NetworkLane {
     NONE,
 }
 
+enum class BondingState {
+    BONDING_ACTIVE,
+    DUAL_READY,
+    WIFI_ONLY,
+    CELLULAR_ONLY,
+    UNAVAILABLE,
+    OFFLINE,
+}
+
 enum class MediaKind {
     VIDEO,
     AUDIO,
@@ -227,4 +236,14 @@ data class NetworkStatus(
     val activeDefaultLane: NetworkLane = NetworkLane.NONE,
 ) {
     val combinedSpeedBps: Long get() = wifiSpeedBps + cellularSpeedBps
+
+    val bondingState: BondingState
+        get() = when {
+            wifiSpeedBps > 0L && cellularSpeedBps > 0L -> BondingState.BONDING_ACTIVE
+            dualReady -> BondingState.DUAL_READY
+            wifiConnected && !cellularConnected -> BondingState.WIFI_ONLY
+            !wifiConnected && cellularConnected -> BondingState.CELLULAR_ONLY
+            !wifiConnected && !cellularConnected -> BondingState.OFFLINE
+            else -> BondingState.UNAVAILABLE
+        }
 }

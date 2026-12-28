@@ -87,12 +87,31 @@ class LinkInspector(
                 return@withContext ytResult
             }
 
+            val effectiveUrl = Formatters.normalizeCloudDownloadUrl(url)
+            val isCloudLink = effectiveUrl != url
+
             // Probe headers with Range: bytes=0-0 (widely supported and fast)
-            val probe = probeUrl(url, referer = null)
+            val probe = try {
+                probeUrl(effectiveUrl, referer = if (isCloudLink) url else null)
+            } catch (primaryErr: Exception) {
+                val altClient = networkManager.getActiveClients(dualEnabled = true, wifiOnly = false)
+                    .map { it.client }
+                    .firstOrNull { it !== client }
+                if (altClient != null) {
+                    probeUrl(effectiveUrl, referer = if (isCloudLink) url else null, clientOverride = altClient)
+                } else {
+                    throw primaryErr
+                }
+            }
             val isHtml = probe.mimeType.contains("text/html", ignoreCase = true) ||
                 probe.mimeType.contains("application/xhtml", ignoreCase = true)
 
             if (isHtml) {
+                if (Formatters.isGoogleDriveUrl(url)) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Google Drive returned a webpage or sign-in prompt. Confirm the file is shared publicly or open it in the Sniffer tab.")
+                    )
+                }
                 val ytResult = youtubeDLEngine.inspect(probe.finalUrl)
                 if (ytResult.isSuccess) return@withContext ytResult
                 return@withContext Result.success(inspectHtmlPage(probe.finalUrl, probe.hostLabel))
@@ -151,7 +170,13 @@ class LinkInspector(
         val eTag: String?,
     )
 
-    private fun probeUrl(url: String, referer: String?, useRange: Boolean = true): ProbeResult {
+    private fun probeUrl(
+        url: String,
+        referer: String?,
+        useRange: Boolean = true,
+        clientOverride: OkHttpClient? = null,
+    ): ProbeResult {
+        val activeClient = clientOverride ?: client
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", MOBILE_UA)
@@ -159,9 +184,9 @@ class LinkInspector(
         if (useRange) reqBuilder.header("Range", "bytes=0-0")
         if (!referer.isNullOrBlank()) reqBuilder.header("Referer", referer)
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        activeClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (useRange && resp.code in setOf(400, 416, 501)) {
-                return probeUrl(url, referer, useRange = false)
+                return probeUrl(url, referer, useRange = false, clientOverride = activeClient)
             }
             val finalUrl = resp.request.url.toString()
             val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()

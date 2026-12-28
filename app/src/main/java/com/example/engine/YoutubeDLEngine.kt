@@ -662,7 +662,11 @@ class YoutubeDLEngine(private val context: Context) {
             // URLs (triggers instant HTTP 403 on android_vr/ios/mweb streams!).
             if (!isGoogleVideo) {
                 map["User-Agent"] = DESKTOP_UA
-                map["Referer"] = pageUrl
+                map["Referer"] = when {
+                    urlHost.contains("cdninstagram.com") || urlHost.contains("instagram.com") -> "https://www.instagram.com/"
+                    urlHost.contains("fbcdn.net") || urlHost.contains("facebook.com") -> "https://www.facebook.com/"
+                    else -> pageUrl
+                }
                 val sameSite = pageHost.isNotBlank() && (urlHost == pageHost || urlHost.endsWith(".$pageHost"))
                 if (sameSite && !cachedCookie.isNullOrBlank()) {
                     map["Cookie"] = cachedCookie
@@ -972,51 +976,129 @@ class YoutubeDLEngine(private val context: Context) {
     }
 
     private fun extractInstagramDirectFallback(url: String): InspectedLink? {
-        val shortcode = Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1)
+        val resolved = resolveRedirectsIfNeeded(url)
+        val shortcode = Formatters.extractInstagramShortcode(resolved) ?: Formatters.extractInstagramShortcode(url)
         val candidates = buildList {
-            if (!shortcode.isNullOrBlank()) add("https://www.instagram.com/p/$shortcode/embed/captioned/")
-            add(url)
-        }
-        for (target in candidates) {
-            val html = fetchHtmlWithCookies(target, DESKTOP_UA, "https://www.instagram.com/") ?: continue
-            val unescaped = html
-                .replace("\\u0026", "&")
-                .replace("\\u002F", "/")
-                .replace("\\/", "/")
-                .replace("&amp;", "&")
-
-            val videoUrl = findFirstMatch(
-                unescaped,
-                """"video_url"\s*:\s*"(https?://[^"]+)"""",
-                """"contentUrl"\s*:\s*"(https?://[^"]+\.mp4[^"]*)"""",
-                """<video[^>]+src=["'](https?://[^"']+)["']""",
-                """<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?://[^"']+)["']""",
-            )
-            if (!videoUrl.isNullOrBlank() && videoUrl.startsWith("http")) {
-                val title = findFirstMatch(html, """<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""")
-                    ?: "Instagram Video"
-                val thumb = findFirstMatch(html, """<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
-                return InspectedLink(
-                    originalUrl = url,
-                    resolvedUrl = videoUrl,
-                    title = title,
-                    fileName = Formatters.sanitizeFileName(title, fallbackExt = "mp4"),
-                    mimeType = "video/mp4",
-                    mediaKind = MediaKind.VIDEO,
-                    sourceKind = SourceKind.DIRECT,
-                    totalBytes = -1L,
-                    supportsRanges = true,
-                    thumbnailUrl = thumb,
-                    hostLabel = "Instagram",
-                    variants = listOf(
-                        MediaVariant("ig_direct", videoUrl, "Original Quality", mimeType = "video/mp4", sourceKind = SourceKind.DIRECT)
-                    ),
-                    refererUrl = "https://www.instagram.com/",
-                    notice = "Direct Instagram stream extracted • Dual-network chunking enabled",
-                )
+            if (!shortcode.isNullOrBlank()) {
+                add("https://www.instagram.com/p/$shortcode/embed/captioned/")
+                add("https://www.instagram.com/p/$shortcode/embed/")
+                add("https://www.instagram.com/reel/$shortcode/")
+                add("https://www.instagram.com/p/$shortcode/")
             }
+            add(resolved)
+        }.distinct()
+        for (target in candidates) {
+            val html = fetchHtmlWithCookies(target, DESKTOP_UA, "https://www.instagram.com/")
+                ?: fetchHtmlWithCookies(target, MOBILE_UA, "https://www.instagram.com/")
+                ?: continue
+            parseInstagramMediaFromHtml(url, html)?.let { return it }
         }
         return null
+    }
+
+    internal fun parseInstagramMediaFromHtml(originalUrl: String, html: String): InspectedLink? {
+        val unescaped = html
+            .replace("\\u0026", "&")
+            .replace("\\u002F", "/")
+            .replace("\\u0025", "%")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+
+        val videoUrls = linkedSetOf<String>()
+        listOf(
+            """"video_url"\s*:\s*"(https?://[^"]+)"""",
+            """"url"\s*:\s*"(https?://[^"]+\.mp4[^"]*)"""",
+            """"contentUrl"\s*:\s*"(https?://[^"]+\.mp4[^"]*)"""",
+            """<video[^>]+src=["'](https?://[^"']+)["']""",
+            """<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?://[^"']+)["']""",
+        ).forEach { pattern ->
+            Regex(pattern, RegexOption.IGNORE_CASE).findAll(unescaped).forEach { m ->
+                val u = m.groupValues[1].trim()
+                if (u.startsWith("http") && !u.contains("static.cdninstagram.com", true)) {
+                    videoUrls.add(u)
+                }
+            }
+        }
+
+        val imageUrls = linkedSetOf<String>()
+        listOf(
+            """"display_url"\s*:\s*"(https?://[^"]+)"""",
+            """<img[^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]+src=["'](https?://[^"']+)["']""",
+        ).forEach { pattern ->
+            Regex(pattern, RegexOption.IGNORE_CASE).findAll(unescaped).forEach { m ->
+                val u = m.groupValues[1].trim()
+                if (u.startsWith("http") && !u.contains("s150x150", true) && !u.contains("profile_pic", true)) {
+                    imageUrls.add(u)
+                }
+            }
+        }
+        if (videoUrls.isEmpty() && imageUrls.isEmpty()) {
+            val ogImg = findFirstMatch(html, """<meta[^>]+property=["']og:image["'][^>]+content=["'](https?://[^"']+)["']""")
+                ?.replace("&amp;", "&")
+            if (!ogImg.isNullOrBlank() && ogImg.contains("cdninstagram.com", true)) {
+                imageUrls.add(ogImg)
+            }
+        }
+
+        val variants = mutableListOf<MediaVariant>()
+        videoUrls.take(10).forEachIndexed { idx, vUrl ->
+            val label = if (videoUrls.size == 1 && imageUrls.isEmpty()) "Original Video" else "Video #${idx + 1}"
+            variants.add(
+                MediaVariant(
+                    id = "ig_v_$idx",
+                    url = vUrl,
+                    label = label,
+                    mimeType = "video/mp4",
+                    sourceKind = SourceKind.DIRECT,
+                )
+            )
+        }
+        imageUrls.take(12).forEachIndexed { idx, iUrl ->
+            val ext = if (iUrl.contains(".webp", true)) "webp" else if (iUrl.contains(".png", true)) "png" else "jpg"
+            val mime = Formatters.guessMimeType("file.$ext")
+            val label = if (variants.isEmpty() && imageUrls.size == 1) "Image (${ext.uppercase(Locale.US)})" else "Slide #${idx + 1} (${ext.uppercase(Locale.US)})"
+            variants.add(
+                MediaVariant(
+                    id = "ig_img_$idx",
+                    url = iUrl,
+                    label = label,
+                    mimeType = mime,
+                    sourceKind = SourceKind.DIRECT,
+                )
+            )
+        }
+        if (variants.isEmpty()) return null
+
+        val primary = variants.first()
+        val isVideoPrimary = primary.mimeType.startsWith("video/")
+        val primaryExt = if (isVideoPrimary) "mp4" else primary.mimeType.substringAfter('/').ifBlank { "jpg" }.replace("jpeg", "jpg")
+        val title = findFirstMatch(html, """<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""")
+            ?: if (isVideoPrimary) "Instagram Video" else "Instagram Post"
+        val thumb = findFirstMatch(html, """<meta[^>]+property=["']og:image["'][^>]+content=["'](https?://[^"']+)["']""")
+            ?.replace("&amp;", "&")
+            ?: imageUrls.firstOrNull()
+        val notice = when {
+            variants.size > 1 -> "Extracted ${variants.size} Instagram media items (video/carousel) • Choose any item below"
+            isVideoPrimary -> "Direct Instagram stream extracted • Dual-network chunking enabled"
+            else -> "Direct Instagram image extracted • Public post"
+        }
+
+        return InspectedLink(
+            originalUrl = originalUrl,
+            resolvedUrl = primary.url,
+            title = title,
+            fileName = Formatters.sanitizeFileName(title, fallbackExt = primaryExt),
+            mimeType = primary.mimeType,
+            mediaKind = if (isVideoPrimary) MediaKind.VIDEO else MediaKind.IMAGE,
+            sourceKind = SourceKind.DIRECT,
+            totalBytes = -1L,
+            supportsRanges = true,
+            thumbnailUrl = thumb,
+            hostLabel = "Instagram",
+            variants = variants,
+            refererUrl = "https://www.instagram.com/",
+            notice = notice,
+        )
     }
 
     private fun fetchHtmlWithCookies(url: String, ua: String, referer: String): String? = runCatching {
@@ -1026,6 +1108,9 @@ class YoutubeDLEngine(private val context: Context) {
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Referer", referer)
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "none")
+            .header("Sec-Fetch-Dest", "document")
         val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
         if (!cookie.isNullOrBlank()) reqBuilder.header("Cookie", cookie)
         helperHttp.newCall(reqBuilder.build()).execute().use { resp ->
